@@ -3,7 +3,7 @@ use crate::css::selector::MatchState;
 use crate::css::{parse_sheet, Media};
 use crate::dom::Document;
 use crate::html::parse_document;
-use crate::style::Engine;
+use crate::style::{Compiled, Engine};
 
 fn picture() -> Arc<Picture> { Picture::from_bitmap(Arc::new(gfx::image::Bitmap { width: 100, height: 50, data: vec![0; 20_000] })) }
 
@@ -13,7 +13,7 @@ fn lay(html: &str) -> T {
     let doc = parse_document(&format!("<!DOCTYPE html>{html}"));
     let mut css = String::from("body{margin:0;font-size:10px;line-height:20px}");
     for n in doc.descendants(0) { if doc.tag(n) == "style" { css.push_str(&doc.text(n)); } }
-    let styles = Engine::new(&[Rc::new(parse_sheet(&css))], Media { width: 800.0, height: 600.0, dark: false }).style_tree(&doc, &MatchState::default(), 0, &Default::default());
+    let styles = { let m = Media { width: 800.0, height: 600.0, dark: false }; Engine::new(&[Compiled::new(&[Rc::new(parse_sheet(&css))], m)], m) }.style_tree(&doc, &MatchState::default(), 0, &Default::default());
     let mut root = build(&BuildInput { doc: &doc, styles: &styles, image: &|_| Some(picture()), old: Default::default() }).unwrap();
     layout_root(&mut root, 800.0, 600.0);
     T { doc, root }

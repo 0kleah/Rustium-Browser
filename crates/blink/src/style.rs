@@ -1,6 +1,6 @@
 //! The cascade: matches rules to elements and computes final property values.
 use crate::css::selector::{Comb, MatchState, Pseudo, Selector, Simple};
-use crate::css::token::{split, to_css, tokenize, trim, Tok};
+use crate::css::token::{intern, split, to_css, tokenize, trim, Tok};
 use crate::css::values::{attr_color, color, number, Len, Units};
 use crate::css::{media_matches, parse_decls, parse_sheet, Decl, Media, Sheet};
 use crate::dom::{Document, NodeId, ROOT};
@@ -147,7 +147,18 @@ impl ComputedStyle {
     pub fn clips(&self) -> bool { self.overflow.0 != Overflow::Visible || self.overflow.1 != Overflow::Visible }
 }
 
-struct Entry { sel: Rc<Selector>, needs: Vec<u8>, decls: Rc<Vec<Decl>>, origin: u8, layer: u32, order: u32 }
+struct Entry { sel: Rc<Selector>, decls: Rc<Vec<Decl>>, /// Filter bits that must occur among the ancestors; unused slots repeat the first.
+    needs: [u8; 4], bare: bool, layer: u32, order: u32 }
+
+/// A rule that applies to an element, with its place in the cascade.
+#[derive(Clone, Copy)]
+struct Hit<'e> { e: &'e Entry, origin: u8, /// False for rules from inside the element's own component.
+    outer: bool, part: u32 }
+impl Hit<'_> {
+    fn rank(&self) -> (u8, bool, u32, u32, u32, u32) { (self.origin, self.outer, self.layer(), self.e.sel.specificity, self.part, self.e.order) }
+    /// Unlayered rules beat layered ones.
+    fn layer(&self) -> u32 { if self.e.layer == u32::MAX { u32::MAX } else { (self.part << 16) | self.e.layer } }
+}
 
 /// A 256-bit Bloom filter of the tags, ids and classes found among an element's ancestors.
 pub type Filter = [u64; 4];
@@ -170,9 +181,13 @@ fn ancestor_needs(s: &Selector) -> Vec<u8> {
 }
 
 #[derive(Default)]
-struct Index { id: HashMap<String, Vec<Entry>>, class: HashMap<String, Vec<Entry>>, tag: HashMap<String, Vec<Entry>>, other: Vec<Entry>, host: Vec<Entry>, slotted: Vec<Entry> }
+struct Index { id: HashMap<Rc<str>, Vec<Entry>>, class: HashMap<Rc<str>, Vec<Entry>>, tag: HashMap<Rc<str>, Vec<Entry>>, other: Vec<Entry>, host: Vec<Entry>, slotted: Vec<Entry> }
 
-pub struct Engine { index: Index, media: Media, features: Features }
+/// Stylesheets prepared for matching. Shadow trees with the same sheet share one of these.
+pub struct Compiled { index: Index, features: Features }
+
+/// All rules of one tree: the built-in sheet, then the tree's own in cascade order.
+pub struct Engine { parts: Vec<Rc<Compiled>>, media: Media }
 
 /// Computed styles of an element and its generated boxes.
 #[derive(Clone, PartialEq)]
@@ -205,40 +220,52 @@ type Shared = HashMap<(usize, Vec<usize>), Rc<ComputedStyle>>;
 
 thread_local!(static UA: Rc<Sheet> = Rc::new(parse_sheet(include_str!("ua.css"))));
 
-impl Engine {
-    pub fn new(sheets: &[Rc<Sheet>], media: Media) -> Self {
+impl Compiled {
+    pub fn new(sheets: &[Rc<Sheet>], media: Media) -> Rc<Self> {
         let mut ix = Index::default();
         let mut features = Features::default();
         let mut order = 0;
         let mut layers: Vec<String> = vec![];
-        let ua = UA.with(|u| u.clone());
-        for (origin, sheet) in std::iter::once((0, &ua)).chain(sheets.iter().map(|s| (1, s))) {
+        for sheet in sheets {
             let map: Vec<u32> = sheet.layers.iter().map(|l| match layers.iter().position(|x| x == l) { Some(i) => i, None => { layers.push(l.clone()); layers.len() - 1 } } as u32).collect();
             for r in &sheet.rules {
                 if !r.media.iter().all(|m| media_matches(m, &media)) { continue; }
                 for s in &r.selectors {
                     order += 1;
                     features.add(s);
-                    let e = Entry { needs: ancestor_needs(s), sel: Rc::new(s.clone()), decls: r.decls.clone(), origin, layer: r.layer.map_or(u32::MAX, |l| map[l as usize]), order };
+                    let n = ancestor_needs(s);
+                    let mut needs = [n.first().copied().unwrap_or(0); 4];
+                    for (a, b) in needs.iter_mut().zip(&n) { *a = *b; }
+                    let e = Entry { needs, bare: n.is_empty(), sel: s.clone(), decls: r.decls.clone(), layer: r.layer.map_or(u32::MAX, |l| map[l as usize]), order };
                     // File the rule under its most selective key so most elements never test it.
                     let last = &s.parts[0].0;
-                    let find = |f: &dyn Fn(&Simple) -> Option<String>| last.iter().find_map(f);
+                    let find = |f: &dyn Fn(&Simple) -> Option<Rc<str>>| last.iter().find_map(f);
                     if s.slotted.is_some() { ix.slotted.push(e); }
                     else if s.targets_host() { ix.host.push(e); }
                     else if let Some(k) = find(&|s| if let Simple::Id(i) = s { Some(i.clone()) } else { None }) { ix.id.entry(k).or_default().push(e); }
-                    else if let Some(k) = find(&|s| if let Simple::Class(i) = s { Some(i.to_ascii_lowercase()) } else { None }) { ix.class.entry(k).or_default().push(e); }
+                    else if let Some(k) = find(&|s| if let Simple::Class(i) = s { Some(intern(&i.to_ascii_lowercase())) } else { None }) { ix.class.entry(k).or_default().push(e); }
                     else if let Some(k) = find(&|s| if let Simple::Tag(i) = s { Some(i.clone()) } else { None }) { ix.tag.entry(k).or_default().push(e); }
                     else { ix.other.push(e); }
                 }
             }
         }
-        Engine { index: ix, media, features }
+        for v in ix.id.values_mut().chain(ix.class.values_mut()).chain(ix.tag.values_mut()).chain([&mut ix.other, &mut ix.host, &mut ix.slotted]) { v.shrink_to_fit(); }
+        Rc::new(Compiled { index: ix, features })
     }
+}
 
-    /// Computes styles for every element under the root.
+impl Engine {
+    /// Combines compiled sheets. The built-in stylesheet is added in front.
+    pub fn new(parts: &[Rc<Compiled>], media: Media) -> Self {
+        // The built-in sheet has no media queries, so one copy serves every page.
+        thread_local!(static BUILT_IN: Rc<Compiled> = Compiled::new(&[UA.with(|u| u.clone())], Media { width: 0.0, height: 0.0, dark: false }));
+        Engine { parts: std::iter::once(BUILT_IN.with(|b| b.clone())).chain(parts.iter().cloned()).collect(), media }
+    }
+    fn hits<'e>(&'e self, outer: bool) -> impl Fn(&'e Entry, usize) -> Hit<'e> { move |e, part| Hit { e, origin: (part > 0) as u8, outer, part: part as u32 } }
+
     pub fn media(&self) -> Media { self.media }
 
-    pub fn features(&self) -> &Features { &self.features }
+    pub fn features(&self) -> impl Iterator<Item = &Features> { self.parts.iter().map(|p| &p.features) }
 
     /// Computes every style from scratch. `fonts` selects which page's web fonts apply.
     pub fn style_tree(&self, doc: &Document, st: &MatchState, fonts: u32, shadows: &HashMap<NodeId, Rc<Engine>>) -> Styles {
@@ -298,22 +325,31 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn style<'e>(&'e self, doc: &Document, n: NodeId, parent: &Rc<ComputedStyle>, rem: f32, st: &MatchState, shared: &mut Shared, filter: &Filter, inner: Option<&'e Engine>, slot: Option<(NodeId, &'e Engine)>) -> Styled {
         let e = doc.el(n).unwrap();
-        let mut hits: Vec<&'e Entry> = vec![];
-        let mut scan = |l: Option<&'e Vec<Entry>>| if let Some(l) = l { hits.extend(l.iter().filter(|r| r.needs.iter().all(|b| has(filter, *b)) && r.sel.matches(doc, n, st))); };
-        if let Some(i) = e.attr("id") { scan(self.index.id.get(i)); }
+        let mut hits: Vec<Hit<'e>> = vec![];
         let mut seen: Vec<String> = vec![];
-        for c in e.classes() { let c = c.to_ascii_lowercase(); if !seen.contains(&c) { scan(self.index.class.get(&c)); seen.push(c); } }
-        scan(self.index.tag.get(&e.tag));
-        scan(Some(&self.index.other));
-        // Rules from inside a component rank below those of the tree the element lives in.
-        let outer = hits.len();
-        if let Some(i) = inner { let st = MatchState { host: Some(n), ..*st }; hits.extend(i.index.host.iter().filter(|r| r.sel.matches(doc, n, &st))); }
-        if let Some((s, i)) = slot {
-            let st = MatchState { host: doc.shadow_root_of(s).map(|r| doc.hosts[&r]), ..*st };
-            hits.extend(i.index.slotted.iter().filter(|r| r.sel.matches(doc, s, &st) && r.sel.slotted.iter().flatten().any(|x| x.matches(doc, n, &st))));
+        for c in e.classes() { let c = c.to_ascii_lowercase(); if !seen.contains(&c) { seen.push(c); } }
+        let id = e.attr("id");
+        let hit = self.hits(true);
+        for (i, part) in self.parts.iter().enumerate() {
+            let ix = &part.index;
+            let mut scan = |l: &'e Vec<Entry>| for r in l { if (r.bare || r.needs.iter().all(|b| has(filter, *b))) && r.sel.matches(doc, n, st) { hits.push(hit(r, i)); } };
+            if let Some(l) = id.and_then(|i| ix.id.get(i)) { scan(l); }
+            for c in &seen { if let Some(l) = ix.class.get(c.as_str()) { scan(l); } }
+            if let Some(l) = ix.tag.get(e.tag.as_str()) { scan(l); }
+            scan(&ix.other);
         }
-        let component: Vec<*const Entry> = hits[outer..].iter().map(|r| *r as *const Entry).collect();
-        hits.sort_by_key(|r| (r.origin, !component.contains(&(*r as *const Entry)), r.layer, r.sel.specificity, r.order));
+        // Rules from inside a component rank below those of the tree the element lives in.
+        if let Some(x) = inner {
+            let (st, hit) = (MatchState { host: Some(n), ..*st }, x.hits(false));
+            for (i, p) in x.parts.iter().enumerate() { hits.extend(p.index.host.iter().filter(|r| r.sel.matches(doc, n, &st)).map(|r| hit(r, i))); }
+        }
+        if let Some((s, x)) = slot {
+            let (st, hit) = (MatchState { host: doc.shadow_root_of(s).map(|r| doc.hosts[&r]), ..*st }, x.hits(false));
+            for (i, p) in x.parts.iter().enumerate() {
+                hits.extend(p.index.slotted.iter().filter(|r| r.sel.matches(doc, s, &st) && r.sel.slotted.iter().flat_map(|l| l.iter()).any(|x| x.matches(doc, n, &st))).map(|r| hit(r, i)));
+            }
+        }
+        hits.sort_by_key(|h| h.rank());
 
         let hints = presentational(doc, n);
         let inline = e.attr("style").map(parse_decls).unwrap_or_default();
@@ -321,22 +357,22 @@ impl Engine {
             let mut v: Vec<Decl> = vec![];
             let own = p == Pseudo::None;
             let mut hinted = false;
-            for r in hits.iter().filter(|r| r.sel.pseudo == p) {
+            for r in hits.iter().filter(|r| r.e.sel.pseudo == p) {
                 if r.origin == 1 && !hinted && own { v.extend(hints.iter().cloned()); hinted = true; }
-                v.extend(r.decls.iter().filter(|d| !d.important).cloned());
+                v.extend(r.e.decls.iter().filter(|d| !d.important).cloned());
             }
             if !hinted && own { v.extend(hints.iter().cloned()); }
             if own { v.extend(inline.iter().filter(|d| !d.important).cloned()); }
             // Important declarations win in reverse layer order.
-            let mut imp: Vec<&&Entry> = hits.iter().filter(|r| r.sel.pseudo == p && r.decls.iter().any(|d| d.important)).collect();
-            imp.sort_by_key(|r| (u32::MAX - r.layer, r.sel.specificity, r.order));
-            for r in imp { v.extend(r.decls.iter().filter(|d| d.important).cloned()); }
+            let mut imp: Vec<&Hit> = hits.iter().filter(|r| r.e.sel.pseudo == p && r.e.decls.iter().any(|d| d.important)).collect();
+            imp.sort_by_key(|r| (u32::MAX - r.layer(), r.e.sel.specificity, r.part, r.e.order));
+            for r in imp { v.extend(r.e.decls.iter().filter(|d| d.important).cloned()); }
             if own { v.extend(inline.iter().filter(|d| d.important).cloned()); }
             v
         };
         // Siblings matched by exactly the same rules share one computed style.
         let key = (hints.is_empty() && inline.is_empty() && doc.parent(n) != Some(ROOT))
-            .then(|| (Rc::as_ptr(parent) as usize, hits.iter().filter(|r| r.sel.pseudo == Pseudo::None).map(|r| Rc::as_ptr(&r.decls) as usize).collect::<Vec<_>>()));
+            .then(|| (Rc::as_ptr(parent) as usize, hits.iter().filter(|r| r.e.sel.pseudo == Pseudo::None).map(|r| Rc::as_ptr(&r.e.decls) as usize).collect::<Vec<_>>()));
         let hit = key.as_ref().and_then(|k| shared.get(k)).cloned();
         let fresh = hit.is_none();
         let own = hit.unwrap_or_else(|| { let mut own = self.compute(&gather(Pseudo::None), parent, rem);
@@ -347,7 +383,7 @@ impl Engine {
         Rc::new(own) });
         if let (Some(k), true) = (key, fresh) { shared.insert(k, own.clone()); }
         let pseudo = |p: Pseudo| -> Option<Rc<ComputedStyle>> {
-            if own.display == Display::None || !hits.iter().any(|r| r.sel.pseudo == p) { return None; }
+            if own.display == Display::None || !hits.iter().any(|r| r.e.sel.pseudo == p) { return None; }
             let mut s = self.compute(&gather(p), &own, rem);
             if p != Pseudo::Placeholder {
                 s.content.as_ref()?;
@@ -1019,7 +1055,7 @@ mod tests {
 
     fn styled(html: &str, css: &str) -> (Document, Styles) {
         let d = parse_document(html);
-        let e = Engine::new(&[Rc::new(parse_sheet(css))], Media { width: 800.0, height: 600.0, dark: false });
+        let e = { let m = Media { width: 800.0, height: 600.0, dark: false }; Engine::new(&[Compiled::new(&[Rc::new(parse_sheet(css))], m)], m) };
         let s = e.style_tree(&d, &MatchState::default(), 0, &HashMap::new());
         (d, s)
     }

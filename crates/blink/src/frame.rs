@@ -8,9 +8,8 @@ use crate::html::{parse_document, parse_fragment};
 use crate::invalidate::{self, Marks};
 use crate::layout::{build, layout_root, salvage, BuildInput, LBox};
 use crate::paint::{paint, DisplayList, PaintInput};
-use crate::style::{BgImage, ComputedStyle, Cursor, Engine, Styles};
+use crate::style::{BgImage, Compiled, ComputedStyle, Cursor, Engine, Styles};
 use gfx::font::{self, WebFont};
-use gfx::image::decode_svg;
 use gfx::picture::Picture;
 use gfx::Rect;
 use std::cell::RefCell;
@@ -52,8 +51,11 @@ pub struct Frame {
     inline_css: HashMap<u64, Rc<Sheet>>,
     svg: SvgCache,
     engine: Option<(Engine, Vec<*const Sheet>, Media)>,
-    /// Constructed stylesheets adopted by the document or a shadow root, as CSS text.
-    adopted: HashMap<NodeId, Vec<String>>,
+    /// Constructed stylesheets, and which of them the document and shadow roots adopted.
+    constructed: Vec<Rc<Sheet>>,
+    adopted: HashMap<NodeId, Vec<Rc<Sheet>>>,
+    /// Prepared sheets for shadow trees, by sheet.
+    compiled: HashMap<*const Sheet, Rc<Compiled>>,
     shadow_engines: HashMap<Vec<*const Sheet>, Rc<Engine>>,
     shadows: HashMap<NodeId, Rc<Engine>>,
     /// Identifies this page's web fonts in the font system.
@@ -94,7 +96,7 @@ impl Frame {
     pub fn new(html: &str, url: Url, viewport: (f32, f32)) -> Self {
         Frame {
             stats: Stats::default(), doc: parse_document(html), url, viewport, state: MatchState::default(), caret: 0, list: DisplayList::default(), page_size: viewport, styles: Styles::default(), root: None,
-            css: HashMap::new(), images: HashMap::new(), requested: HashSet::new(), inline_css: HashMap::new(), svg: Default::default(), engine: None, adopted: HashMap::new(), shadow_engines: HashMap::new(), shadows: HashMap::new(),
+            css: HashMap::new(), images: HashMap::new(), requested: HashSet::new(), inline_css: HashMap::new(), svg: Default::default(), engine: None, constructed: vec![], adopted: HashMap::new(), compiled: HashMap::new(), shadow_engines: HashMap::new(), shadows: HashMap::new(),
             font_scope: NEXT_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed), faces: vec![], font_data: HashMap::new(), installed: HashSet::new(), base: RefCell::new(None),
             styled: None, chains: Default::default(), sheets_seen: None, css_count: 0, dirty: HashSet::new(), rebuild: true, laid_out: None, arrived: HashSet::new(), repaint: true, painted: (0, None), unscanned: vec![], scan_images: true, scan_fonts: true,
         }
@@ -143,7 +145,7 @@ impl Frame {
                 out.push(s);
             }
         }
-        for t in self.adopted.get(&root).cloned().into_iter().flatten() { out.push(self.parsed(&t)); }
+        out.extend(self.adopted.get(&root).into_iter().flatten().cloned());
         out
     }
     fn add_sheet(&self, url: &str, out: &mut Vec<Rc<Sheet>>, depth: usize) {
@@ -241,7 +243,14 @@ impl Frame {
     pub fn add_image(&mut self, url: &str, image: Option<Arc<Picture>>) { self.images.insert(url.to_string(), image); self.arrived.insert(url.to_string()); }
     pub fn image_for(&self, n: NodeId) -> Option<Arc<Picture>> { self.images.get(&self.image_url(n, &self.base_url())?)?.clone() }
     /// Sets the constructed stylesheets of the document or a shadow root.
-    pub fn adopt_sheets(&mut self, root: NodeId, css: Vec<String>) { self.adopted.insert(root, css); self.css_count += 1; }
+    pub fn adopt_sheets(&mut self, root: NodeId, sheets: &[usize]) { self.adopted.insert(root, sheets.iter().filter_map(|i| self.constructed.get(*i).cloned()).collect()); self.css_count += 1; }
+    /// Parses the text of a constructed stylesheet and returns a number for `adopt_sheets`.
+    pub fn construct_sheet(&mut self, css: &str) -> usize {
+        let s = self.parsed(css);
+        if let Some(i) = self.constructed.iter().position(|x| Rc::ptr_eq(x, &s)) { return i; }
+        self.constructed.push(s);
+        self.constructed.len() - 1
+    }
 
     /// Forces a repaint, e.g. after an element scrolled.
     pub fn invalidate(&mut self) { self.repaint = true; }
@@ -258,7 +267,8 @@ impl Frame {
         let media = self.media();
         let mut all = false;
         if !self.engine.as_ref().is_some_and(|(_, i, m)| *i == ids && *m == media) {
-            self.engine = Some((Engine::new(&sheets, media), ids, media));
+            if self.engine.as_ref().is_some_and(|e| e.2 != media) { self.compiled.clear(); }
+            self.engine = Some((Engine::new(&[Compiled::new(&sheets, media)], media), ids, media));
             let faces: Vec<FontFace> = sheets.iter().flat_map(|s| s.fonts.iter().cloned()).collect();
             if faces != self.faces { self.faces = faces; self.installed.clear(); self.scan_fonts = true; self.rebuild = true; font::drop_scope(self.font_scope); }
             all = true;
@@ -272,7 +282,10 @@ impl Frame {
         for r in roots {
             let sheets = self.active_sheets(r, &links, &base);
             let ids: Vec<*const Sheet> = sheets.iter().map(Rc::as_ptr).collect();
-            let e = match self.shadow_engines.get(&ids).or_else(|| old.get(&ids)).filter(|e| e.media() == media) { Some(e) => e.clone(), None => Rc::new(Engine::new(&sheets, media)) };
+            let e = match self.shadow_engines.get(&ids).or_else(|| old.get(&ids)).filter(|e| e.media() == media) { Some(e) => e.clone(), None => {
+                let parts: Vec<Rc<Compiled>> = sheets.iter().map(|s| self.compiled.entry(Rc::as_ptr(s)).or_insert_with(|| Compiled::new(std::slice::from_ref(s), media)).clone()).collect();
+                Rc::new(Engine::new(&parts, media))
+            } };
             self.shadow_engines.insert(ids, e.clone());
             // Only a component whose own sheets changed needs a full restyle.
             if !self.doc.changes.everything && !self.shadows.get(&r).is_some_and(|o| Rc::ptr_eq(o, &e)) { let h = self.doc.hosts[&r]; self.doc.changes.list.push(Change::Children(h)); }
@@ -309,7 +322,10 @@ impl Frame {
         }
         let engine = &self.engine.as_ref().unwrap().0;
         let marks = if everything { Marks { everything: true, ..Default::default() } } else {
-            let features: Vec<_> = std::iter::once(engine.features()).chain(self.shadow_engines.values().map(|e| e.features())).collect();
+            // Shared sheets only need to be looked at once.
+            let mut features: Vec<&invalidate::Features> = engine.features().chain(self.shadow_engines.values().flat_map(|e| e.features())).collect();
+            features.sort_unstable_by_key(|f| *f as *const _ as usize);
+            features.dedup_by_key(|f| *f as *const _ as usize);
             let states: Vec<_> = ["hover", "focus", "active"].into_iter().zip(self.chains.iter().zip(&chains)).filter(|(_, (a, b))| a != b).map(|(k, (a, b))| (k, &a[..], &b[..])).collect();
             invalidate::collect(&self.doc, &changes.list, &states, &features)
         };
@@ -477,9 +493,7 @@ impl Frame {
         }
         let open = src.find('>')?;
         src = format!("<svg{attrs}{}><defs>{extra}</defs>{}", &src[4..open], &src[open + 1..]);
-        // Icons are drawn at double size so that they stay sharp when the page is zoomed.
-        let k = if w * h > 250_000.0 { 1.0 } else { 2.0 };
-        let b = decode_svg(src.replace("&nbsp;", " ").as_bytes(), Some((w * k, h * k))).map(Picture::from_bitmap);
+        let b = Some(Picture::svg(src.replace("&nbsp;", " "), w.ceil() as u32, h.ceil() as u32));
         self.svg.borrow_mut().insert(n, (key, b.clone()));
         b
     }

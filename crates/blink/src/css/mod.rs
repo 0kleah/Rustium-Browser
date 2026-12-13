@@ -11,7 +11,7 @@ use token::{split, tokenize, trim, Tok};
 pub struct Decl { pub name: Rc<str>, pub value: Rc<Vec<Tok>>, pub important: bool }
 
 #[derive(Debug, Clone)]
-pub struct Rule { pub selectors: Vec<Selector>, pub decls: Rc<Vec<Decl>>, pub media: Vec<Rc<Vec<Tok>>>, pub layer: Option<u32> }
+pub struct Rule { pub selectors: Box<[Rc<Selector>]>, pub decls: Rc<Vec<Decl>>, pub media: Box<[Rc<Vec<Tok>>]>, pub layer: Option<u32> }
 
 #[derive(Debug, Clone, Default)]
 pub struct Sheet { pub rules: Vec<Rule>, pub imports: Vec<String>, pub layers: Vec<String>, pub fonts: Vec<FontFace> }
@@ -30,6 +30,7 @@ pub fn parse_sheet(src: &str) -> Sheet {
     let mut cx = Ctx { sheet: Sheet::default(), layers: vec![] };
     rules(&tokenize(src), &mut cx, None, &[], "");
     cx.sheet.layers = cx.layers;
+    cx.sheet.rules.shrink_to_fit();
     cx.sheet
 }
 
@@ -128,11 +129,12 @@ fn unicode_ranges(s: &str) -> Vec<(u32, u32)> {
 
 fn style_rule(prelude: &[Tok], b: &[Tok], cx: &mut Ctx, parent: Option<&[Tok]>, media: &[Rc<Vec<Tok>>], layer: &str) {
     let full: Vec<Tok> = match parent { Some(p) => nest(p, prelude), None => prelude.to_vec() };
-    let (decls, nested) = body(b);
+    let (mut decls, nested) = body(b);
     if let Some(selectors) = selector::parse_list(&full) {
         if !decls.is_empty() {
             let layer = if layer.is_empty() { None } else { Some(layer_id(cx, layer.to_string())) };
-            cx.sheet.rules.push(Rule { selectors, decls: Rc::new(decls), media: media.to_vec(), layer });
+            decls.shrink_to_fit();
+            cx.sheet.rules.push(Rule { selectors: selectors.into_iter().map(Rc::new).collect(), decls: Rc::new(decls), media: media.into(), layer });
         }
     }
     if full.len() > 4000 { return; } // Nested `&` can grow exponentially.
@@ -199,7 +201,7 @@ fn decl(t: &[Tok]) -> Option<Decl> {
     }
     let custom = name.starts_with("--");
     if v.is_empty() && !custom { return None; }
-    Some(Decl { name: if custom { name.into() } else { name.to_ascii_lowercase().into() }, value: Rc::new(v.to_vec()), important })
+    Some(Decl { name: if custom { token::intern(name) } else { token::intern(&name.to_ascii_lowercase()) }, value: Rc::new(v.to_vec()), important })
 }
 
 /// Evaluates `and` / `or` / `not` chains over parenthesised conditions.

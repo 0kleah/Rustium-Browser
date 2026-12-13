@@ -98,6 +98,8 @@ pub struct Tab {
     load_fired: bool,
     refresh: Option<(Instant, Url)>,
     restore: Option<f32>,
+    /// When to tidy up memory after a page has loaded.
+    tidy: Option<Instant>,
     next_timer: Option<Instant>,
     events: Vec<Event>,
     pub popup: Option<Popup>,
@@ -110,7 +112,7 @@ impl Tab {
         let frame = Rc::new(RefCell::new(Frame::new("", Url::parse("about:blank").unwrap(), viewport)));
         Tab {
             shared, frame, rt: None, tx, rx, page: 0, load: 0, pending: None, entries: vec![], index: 0, viewport, scroll: 0.0, scripts: vec![], ran: HashSet::new(), graph: Default::default(), outstanding: 0, styles_left: 0,
-            committed: Instant::now(), started: Instant::now(), timing: [0; 3], content_loaded: true, load_fired: true, refresh: None, restore: None, next_timer: None, events: vec![], popup: None, input: Default::default(),
+            committed: Instant::now(), started: Instant::now(), timing: [0; 3], content_loaded: true, load_fired: true, refresh: None, restore: None, tidy: None, next_timer: None, events: vec![], popup: None, input: Default::default(),
         }
     }
 
@@ -290,6 +292,7 @@ impl Tab {
         if !self.load_fired && self.outstanding == 0 {
             self.load_fired = true;
             self.timing[2] = self.started.elapsed().as_millis() as u32;
+            self.tidy = Some(Instant::now() + Duration::from_millis(300));
             if let Some(r) = &mut self.rt { r.set_ready("complete"); }
             self.fire(None, "load", "{}");
             self.fire(None, "pageshow", "{}");
@@ -463,6 +466,7 @@ impl Tab {
         if self.refresh.as_ref().is_some_and(|r| r.0 <= Instant::now()) { let (_, u) = self.refresh.take().unwrap(); self.follow(u, true); }
         if self.input.scrolled { let want = self.frame.borrow_mut().take_lazy(self.scroll); self.load_resources(want); }
         if std::mem::take(&mut self.input.scrolled) { changed = true; self.fire(None, "scroll", "{}"); self.input.scrolled = false; }
+        if self.tidy.is_some_and(|t| t <= Instant::now()) { self.tidy = None; if let Some(r) = &mut self.rt { r.collect_garbage(); } }
         let next = self.rt.as_mut().and_then(|r| r.tick());
         self.run_actions();
         self.next_timer = next.map(|ms| Instant::now() + Duration::from_secs_f64((ms / 1000.0).clamp(0.004, 3600.0)));
@@ -481,7 +485,7 @@ impl Tab {
     /// When `update` should run next even without new events.
     pub fn wake_at(&self) -> Option<Instant> {
         let paint = (self.styles_left > 0).then(|| self.committed + Duration::from_millis(1500)).filter(|t| *t > Instant::now());
-        [self.next_timer, self.refresh.as_ref().map(|r| r.0), paint].into_iter().flatten().min()
+        [self.next_timer, self.tidy, self.refresh.as_ref().map(|r| r.0), paint].into_iter().flatten().min()
     }
     /// True once everything the page asked for has arrived.
     pub fn settled(&self) -> bool { self.pending.is_none() && self.load_fired && self.outstanding == 0 }

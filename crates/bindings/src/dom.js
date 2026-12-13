@@ -407,12 +407,12 @@ class ShadowRoot extends DocumentFragment {
 }
 Object.defineProperty(ShadowRoot.prototype, 'innerHTML', Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML'));
 class CSSStyleSheet {
-  constructor() { def(this, { _t: '', _roots: new Set() }); this.disabled = false; this.ownerNode = null; }
-  replaceSync(t) { this._t = String(t); for (const r of this._roots) adopt(r); } replace(t) { this.replaceSync(t); return Promise.resolve(this); }
+  constructor() { def(this, { _t: '', _n: -1, _roots: new Set() }); this.disabled = false; this.ownerNode = null; }
+  replaceSync(t) { this._t = String(t); this._n = -1; for (const r of this._roots) adopt(r); } replace(t) { this.replaceSync(t); return Promise.resolve(this); }
   insertRule(r) { this.replaceSync(this._t + '\n' + r); return 0; } deleteRule() {} get cssRules() { return []; } get rules() { return []; }
 }
 const adoptions = new WeakMap();
-const adopt = r => h('adopt', id(r), (adoptions.get(r) || []).filter(s => !s.disabled).map(s => s._t));
+const adopt = r => h('adopt', id(r), (adoptions.get(r) || []).filter(s => !s.disabled).map(s => s._n < 0 ? (s._n = h('sheet', s._t)) : s._n));
 // Pages both assign this list and push to it.
 const adopted = { get() { let l = adoptions.get(this); if (!l) adoptions.set(this, l = []); return new Proxy(l, { set: (t, k, v) => { t[k] = v; if (v instanceof CSSStyleSheet) v._roots.add(this); adopt(this); return true; } }); }, set(v) { const l = [...v]; adoptions.set(this, l); l.forEach(s => s._roots.add(this)); adopt(this); }, configurable: true };
 const slotChanged = s => Promise.resolve().then(() => { if (s.isConnected) dispatch(s, new Event('slotchange', { bubbles: true })); });

@@ -1,6 +1,7 @@
 //! Selector parsing and matching.
-use super::token::{split, trim, Tok};
+use super::token::{intern, split, trim, Tok};
 use crate::dom::{Document, NodeData, NodeId};
+use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Comb { Descendant, Child, Next, Later }
@@ -11,10 +12,10 @@ pub enum Pseudo { None, Before, After, Placeholder, Marker }
 #[derive(Debug, Clone)]
 pub enum Simple {
     Any,
-    Tag(String),
-    Id(String),
-    Class(String),
-    Attr { name: String, op: char, value: String, ci: bool },
+    Tag(Rc<str>),
+    Id(Rc<str>),
+    Class(Rc<str>),
+    Attr(Box<AttrTest>),
     Nth { a: i32, b: i32, last: bool, of_type: bool },
     OnlyChild, OnlyOfType, Root, Empty, Link, Hover, Focus, FocusWithin, PopoverOpen, Active, Checked, Disabled, Enabled, Required, Optional, PlaceholderShown,
     /// `:host` or `:host(...)`.
@@ -27,10 +28,14 @@ pub enum Simple {
     Never,
 }
 
+/// `[name op value]`; `op` is a space for a bare `[name]`.
+#[derive(Debug, Clone)]
+pub struct AttrTest { pub name: Rc<str>, pub op: char, pub value: Rc<str>, pub ci: bool }
+
 /// Compounds are stored right to left; each `Comb` links to the next entry.
 #[derive(Debug, Clone)]
-pub struct Selector { pub parts: Vec<(Vec<Simple>, Comb)>, pub pseudo: Pseudo, pub specificity: u32, /// The argument of `::slotted()`; `parts` then describe the slot.
-    pub slotted: Option<Vec<Selector>> }
+pub struct Selector { pub parts: Box<[(Box<[Simple]>, Comb)]>, pub pseudo: Pseudo, pub specificity: u32, /// The argument of `::slotted()`; `parts` then describe the slot.
+    pub slotted: Option<Box<[Selector]>> }
 
 #[derive(Default, Clone, Copy)]
 pub struct MatchState { pub hover: Option<NodeId>, pub focus: Option<NodeId>, pub active: Option<NodeId>, /// The host whose shadow styles are being matched.
@@ -50,11 +55,11 @@ fn parse(toks: &[Tok]) -> Option<Selector> {
     if let Some(i) = toks.iter().position(|t| matches!(t, Tok::Func(n, _) if &**n == "slotted")) {
         // Only a pseudo-element such as ::before may follow, and those are not supported here.
         if i + 1 != toks.len() || i < 2 { return None; }
-        if let Tok::Func(_, a) = &toks[i] { slotted = Some(parse_list(a)?); }
+        if let Tok::Func(_, a) = &toks[i] { slotted = Some(parse_list(a)?.into_boxed_slice()); }
         toks = trim(&toks[..i - 2]);
         if toks.is_empty() { toks = &[Tok::Delim('*')]; }
     }
-    let mut parts: Vec<(Vec<Simple>, Comb)> = vec![];
+    let mut parts: Vec<(Box<[Simple]>, Comb)> = vec![];
     let mut cur: Vec<Simple> = vec![];
     let mut comb = Comb::Descendant;
     let mut pseudo = Pseudo::None;
@@ -67,20 +72,20 @@ fn parse(toks: &[Tok]) -> Option<Selector> {
                 i += 1;
             }
             if cur.is_empty() || i >= toks.len() { return None; }
-            parts.push((std::mem::take(&mut cur), comb));
+            parts.push((std::mem::take(&mut cur).into(), comb));
             comb = c;
             continue;
         }
         i += simple(&toks[i..], &mut cur, &mut pseudo)?;
     }
     if cur.is_empty() { if pseudo == Pseudo::None { return None; } cur.push(Simple::Any); }
-    parts.push((cur, comb));
+    parts.push((cur.into(), comb));
     // `comb` so far links each compound to the one before it; re-pair for right-to-left matching.
     parts.reverse();
     let mut spec = parts.iter().flat_map(|(s, _)| s).map(specificity).sum::<u32>();
     if pseudo != Pseudo::None { spec += 1; }
     if let Some(l) = &slotted { spec += 1 + l.iter().map(|s| s.specificity).max().unwrap_or(0); }
-    Some(Selector { parts, pseudo, specificity: spec, slotted })
+    Some(Selector { parts: parts.into(), pseudo, specificity: spec, slotted })
 }
 
 fn specificity(s: &Simple) -> u32 {
@@ -101,17 +106,17 @@ fn simple(t: &[Tok], out: &mut Vec<Simple>, pseudo: &mut Pseudo) -> Option<usize
     match &t[0] {
         Tok::Delim('*') => { out.push(Simple::Any); Some(1) }
         Tok::Delim('&') => { out.push(Simple::Any); Some(1) }
-        Tok::Ident(n) => { if !out.is_empty() { return None; } out.push(Simple::Tag(n.to_ascii_lowercase())); Some(1) }
-        Tok::Hash(n) => { out.push(Simple::Id(n.to_string())); Some(1) }
-        Tok::Delim('.') => { out.push(Simple::Class(t.get(1)?.ident()?.to_string())); Some(2) }
+        Tok::Ident(n) => { if !out.is_empty() { return None; } out.push(Simple::Tag(intern(&n.to_ascii_lowercase()))); Some(1) }
+        Tok::Hash(n) => { out.push(Simple::Id(n.clone())); Some(1) }
+        Tok::Delim('.') => { out.push(Simple::Class(intern(t.get(1)?.ident()?))); Some(2) }
         Tok::Block('[', a) => {
             let a: Vec<&Tok> = a.iter().filter(|t| **t != Tok::Ws).collect();
-            let name = a.first()?.ident()?.to_ascii_lowercase();
-            if a.len() == 1 { out.push(Simple::Attr { name, op: ' ', value: String::new(), ci: false }); return Some(1); }
+            let name = intern(&a.first()?.ident()?.to_ascii_lowercase());
+            if a.len() == 1 { out.push(Simple::Attr(Box::new(AttrTest { name, op: ' ', value: intern(""), ci: false }))); return Some(1); }
             let (op, k) = match a[1] { Tok::Delim('=') => ('=', 2), Tok::Delim(c @ ('~' | '|' | '^' | '$' | '*')) if a.get(2)?.is('=') => (*c, 3), _ => return None };
-            let value = match a.get(k)? { Tok::Str(s) | Tok::Ident(s) => s.to_string(), Tok::Num(n) => n.to_string(), _ => return None };
-            let ci = a.get(k + 1).and_then(|t| t.ident()).is_some_and(|i| i.eq_ignore_ascii_case("i")) || name == "type";
-            out.push(Simple::Attr { name, op, value, ci });
+            let value = match a.get(k)? { Tok::Str(s) | Tok::Ident(s) => s.clone(), Tok::Num(n) => n.to_string().into(), _ => return None };
+            let ci = a.get(k + 1).and_then(|t| t.ident()).is_some_and(|i| i.eq_ignore_ascii_case("i")) || &*name == "type";
+            out.push(Simple::Attr(Box::new(AttrTest { name, op, value, ci })));
             Some(1)
         }
         Tok::Delim(':') => {
@@ -246,20 +251,21 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, st: &MatchState) -> boo
     let is_control = || matches!(e.tag.as_str(), "input" | "button" | "select" | "textarea" | "option" | "fieldset");
     match s {
         Simple::Any => true,
-        Simple::Tag(t) => e.tag == *t,
-        Simple::Id(i) => e.attr("id") == Some(i),
-        Simple::Class(c) => if doc.quirks { e.classes().any(|x| x.eq_ignore_ascii_case(c)) } else { e.classes().any(|x| x == c) },
-        Simple::Attr { name, op, value, ci } => {
-            let Some(v) = e.attr(name) else { return false };
-            let (v, w) = if *ci { (v.to_ascii_lowercase(), value.to_ascii_lowercase()) } else { (v.to_string(), value.clone()) };
-            match op {
+        Simple::Tag(t) => e.tag == **t,
+        Simple::Id(i) => e.attr("id") == Some(&**i),
+        Simple::Class(c) => if doc.quirks { e.classes().any(|x| x.eq_ignore_ascii_case(c)) } else { e.classes().any(|x| x == &**c) },
+        Simple::Attr(t) => {
+            let Some(v) = e.attr(&t.name) else { return false };
+            let lower;
+            let (v, w) = if t.ci { lower = (v.to_ascii_lowercase(), t.value.to_ascii_lowercase()); (lower.0.as_str(), lower.1.as_str()) } else { (v, &*t.value) };
+            match t.op {
                 ' ' => true,
                 '=' => v == w,
                 '~' => !w.is_empty() && v.split_ascii_whitespace().any(|x| x == w),
-                '|' => v == w || v.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('-')),
-                '^' => !w.is_empty() && v.starts_with(&w),
-                '$' => !w.is_empty() && v.ends_with(&w),
-                _ => !w.is_empty() && v.contains(&w),
+                '|' => v == w || v.strip_prefix(w).is_some_and(|r| r.starts_with('-')),
+                '^' => !w.is_empty() && v.starts_with(w),
+                '$' => !w.is_empty() && v.ends_with(w),
+                _ => !w.is_empty() && v.contains(w),
             }
         }
         Simple::Nth { a, b, last, of_type } => {

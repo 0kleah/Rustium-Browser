@@ -44,13 +44,18 @@ impl Picture {
             Picture::new(w, h, Source::File(bytes, mime.to_string()), first)
         };
         if let Some(b) = &*p.decoded.lock().unwrap() { HELD.fetch_add(b.data.len(), Relaxed); }
+        Some(Self::register(p))
+    }
+    fn register(p: Picture) -> Arc<Picture> {
         let p = Arc::new(p);
         let mut all = ALL.lock().unwrap();
-        all.retain(|w| w.strong_count() > 0);
+        if all.len() == all.capacity() { all.retain(|w| w.strong_count() > 0); }
         all.push(Arc::downgrade(&p));
         drop(all);
-        Some(p)
+        p
     }
+    /// An SVG that will be shown at a known size. Nothing is drawn until it comes into view.
+    pub fn svg(source: String, width: u32, height: u32) -> Arc<Picture> { Self::register(Picture::new(width, height, Source::Svg(Arc::new(source.into_bytes())), None)) }
     pub fn from_bitmap(b: Arc<Bitmap>) -> Arc<Picture> { Arc::new(Picture::new(b.width, b.height, Source::Ready, Some(b))) }
 
     /// The decoded picture for drawing at `w` x `h` pixels, and whether a better one should be decoded.

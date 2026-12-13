@@ -138,6 +138,8 @@ pub enum ModuleSource { Script(String), Json(String) }
 pub struct Loader { sources: RefCell<HashMap<String, ModuleSource>>, modules: RefCell<HashMap<String, Module>>, pub map: RefCell<ImportMap> }
 
 impl Loader {
+    /// True if this page has not used any modules.
+    pub fn is_empty(&self) -> bool { self.modules.borrow().is_empty() && self.sources.borrow().is_empty() }
     pub fn add(&self, url: &str, src: ModuleSource) { self.sources.borrow_mut().entry(url.to_string()).or_insert(src); }
 
     fn get(&self, spec: &str, base: &str, cx: &mut Context) -> JsResult<Module> {

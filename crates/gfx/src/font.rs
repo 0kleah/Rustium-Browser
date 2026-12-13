@@ -1,5 +1,5 @@
 //! System font lookup, per-character fallback, measuring and glyph rasterisation.
-use ab_glyph::{Font as _, FontVec, GlyphId, PxScale};
+use ab_glyph::{Font as _, FontRef, GlyphId, PxScale};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -28,7 +28,8 @@ impl Metrics { pub fn line_height(&self) -> f32 { self.ascent + self.descent + s
 /// An alpha mask for one glyph; `left`/`top` are offsets from the pen position.
 pub struct GlyphMask { pub left: i32, pub top: i32, pub w: usize, pub h: usize, pub alpha: Vec<u8> }
 
-struct Face { font: FontVec, ascent: f32, descent: f32, gap: f32, x_height: f32, fake_bold: bool, fake_italic: bool }
+struct Face { font: FontRef<'static>, /// Keeps a web font's data alive for `font`, which borrows it.
+    _data: Option<Arc<Vec<u8>>>, ascent: f32, descent: f32, gap: f32, x_height: f32, fake_bold: bool, fake_italic: bool }
 
 /// How a web font was declared.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,7 +61,7 @@ pub fn decode_web_font(bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
         b"wOFF" => wuff::decompress_woff1(bytes).ok()?,
         _ => bytes.to_vec(),
     };
-    FontVec::try_from_vec(data.clone()).ok()?.units_per_em()?;
+    FontRef::try_from_slice(&data).ok()?.units_per_em()?;
     Some(Arc::new(data))
 }
 
@@ -120,8 +121,13 @@ impl FontSystem {
         let info = self.db.face(id)?;
         let fake_bold = bold && info.weight.0 < 600;
         let fake_italic = italic && info.style == fontdb::Style::Normal;
-        let loaded = self.db.with_face_data(id, |d, i| FontVec::try_from_vec_and_index(d.to_vec(), i).ok()).flatten().and_then(|font| {
-            make_face(font, fake_bold, fake_italic)
+        // Installed fonts are mapped from disk, so Windows only loads the parts that are used and
+        // shares them with other programs. They stay mapped until the browser closes.
+        // SAFETY: font files are not expected to be changed in place while mapped; this is what
+        // every program that maps fonts relies on.
+        let loaded = unsafe { self.db.make_shared_face_data(id) }.and_then(|(data, index)| {
+            let bytes: &'static [u8] = (**Box::leak(Box::new(data))).as_ref();
+            make_face(FontRef::try_from_slice_and_index(bytes, index).ok()?, None, fake_bold, fake_italic)
         });
         let idx = loaded.map(|f| self.add(f));
         self.by_id.insert((id, bold, italic), idx);
@@ -140,11 +146,13 @@ impl FontSystem {
         for f in list.iter_mut().filter(|f| f.info.weight == best.weight && f.info.italic == best.italic) {
             let faces = &mut self.faces;
             let idx = *f.built.entry((key.weight, key.italic)).or_insert_with(|| {
-                let mut font = FontVec::try_from_vec(f.data.to_vec()).ok()?;
+                // SAFETY: the face holds on to `data`, and a vector behind an `Arc` never moves.
+                let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(f.data.as_ptr(), f.data.len()) };
+                let mut font = FontRef::try_from_slice(bytes).ok()?;
                 use ab_glyph::VariableFont as _;
                 let w = key.weight.clamp(best.weight.0, best.weight.1);
                 if best.weight.0 != best.weight.1 { font.set_variation(b"wght", w as f32); }
-                faces.push(Some(make_face(font, key.weight >= 600 && best.weight.1 < 600, key.italic && !best.italic)?));
+                faces.push(Some(make_face(font, Some(f.data.clone()), key.weight >= 600 && best.weight.1 < 600, key.italic && !best.italic)?));
                 Some(faces.len() - 1)
             });
             // Later declarations take priority over earlier ones.
@@ -221,10 +229,10 @@ impl FontSystem {
 
 const NO_GLYPH: u16 = u16::MAX;
 
-fn make_face(font: FontVec, fake_bold: bool, fake_italic: bool) -> Option<Face> {
+fn make_face(font: FontRef<'static>, data: Option<Arc<Vec<u8>>>, fake_bold: bool, fake_italic: bool) -> Option<Face> {
     let upem = font.units_per_em()?;
     let x_height = font.outline(font.glyph_id('x')).map(|o| o.bounds.max.y.abs().max(o.bounds.min.y.abs()) / upem).unwrap_or(0.5);
-    Some(Face { ascent: font.ascent_unscaled() / upem, descent: -font.descent_unscaled() / upem, gap: font.line_gap_unscaled() / upem, x_height, font, fake_bold, fake_italic })
+    Some(Face { ascent: font.ascent_unscaled() / upem, descent: -font.descent_unscaled() / upem, gap: font.line_gap_unscaled() / upem, x_height, font, _data: data, fake_bold, fake_italic })
 }
 
 /// Makes a web font available to keys with this `scope`.

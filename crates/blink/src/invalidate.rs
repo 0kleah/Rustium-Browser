@@ -54,7 +54,7 @@ fn subject(parts: &[Simple]) -> Filter {
 impl Features {
     pub fn add(&mut self, sel: &Selector) {
         let target = match &sel.slotted { Some(l) => l.iter().fold([0; 4], |mut f, s| { or(&mut f, &subject(&s.parts[0].0)); f }), None => subject(&sel.parts[0].0) };
-        for s in sel.slotted.iter().flatten() { self.selector(s, Place::Own, &target); }
+        for s in sel.slotted.iter().flat_map(|l| l.iter()) { self.selector(s, Place::Own, &target); }
         // The slot that a `::slotted()` rule names is an ancestor of what it styles.
         self.selector(sel, if sel.slotted.is_some() { Place::Below } else { Place::Own }, &target);
     }
@@ -80,7 +80,7 @@ impl Features {
             Simple::Any | Simple::Tag(_) | Simple::Root | Simple::Never => {}
             Simple::Id(i) => self.mark(key(ID, i), place, target),
             Simple::Class(c) => self.mark(key(CLASS, c), place, target),
-            Simple::Attr { name, .. } => { attr(name); if name == "class" || name == "id" { self.mark(key(STATE, name), place, target); } }
+            Simple::Attr(t) => { attr(&t.name); if matches!(&*t.name, "class" | "id") { self.mark(key(STATE, &t.name), place, target); } }
             Simple::Link => attr("href"),
             Simple::Checked => attr("checked"),
             Simple::Disabled | Simple::Enabled => attr("disabled"),

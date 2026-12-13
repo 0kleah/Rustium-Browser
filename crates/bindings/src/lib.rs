@@ -72,6 +72,8 @@ impl Runtime {
         // The default loader reads modules from disk, which would let any page run local files through import().
         let loader = Rc::new(modules::Loader::default());
         let mut cx = Context::builder().module_loader(loader.clone()).build().map_err(|e| e.to_string())?;
+        // The optimiser costs more time on large bundles than it saves.
+        cx.set_optimizer_options(boa_engine::optimizer::OptimizerOptions::empty());
         cx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
         cx.runtime_limits_mut().set_recursion_limit(6000);
         // Scripts must hit the recursion limit first: the engine does not recover from a full value stack.
@@ -113,9 +115,13 @@ impl Runtime {
         if let Err(e) = self.cx.eval(Source::from_bytes(src)) { self.log(e); }
         self.jobs();
         self.busy += t0.elapsed();
+        // Compiled code no longer needs the parser's table of names, which can reach many megabytes.
+        if src.len() > 50_000 && self.loader.is_empty() { self.cx.reset_interner(); }
         self.host.script.set(None);
         self.rt_call("script", &[(-1.0).into()]);
     }
+    /// Frees objects that scripts no longer use. Meant for idle moments, as it takes a while on large pages.
+    pub fn collect_garbage(&mut self) { self.enter(); boa_engine::gc::force_collect(); }
     pub fn set_import_map(&self, m: ImportMap) { *self.loader.map.borrow_mut() = m; }
     pub fn import_map(&self) -> ImportMap { self.loader.map.borrow().clone() }
     /// Makes a fetched module available to the engine.
@@ -312,11 +318,12 @@ fn call(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
         "host" => opt(f.borrow().doc.hosts.get(&node(1)?).copied()),
         "assigned" => { let v = f.borrow().doc.assigned(node(1)?); nodes(v, cx) }
         "slotOf" => opt(blink::style::slot_of(&f.borrow().doc, node(1)?)),
+        "sheet" => { let t = txt(1, cx)?; (f.borrow_mut().construct_sheet(&t) as f64).into() }
         "adopt" => {
             let l = JsArray::from_object(arg(2).to_object(cx)?)?;
-            let mut css = vec![];
-            for i in 0..l.length(cx)? { css.push(l.get(i, cx)?.to_string(cx)?.to_std_string_lossy()); }
-            f.borrow_mut().adopt_sheets(node(1)?, css);
+            let mut ids = vec![];
+            for i in 0..l.length(cx)? { if let Some(n) = l.get(i, cx)?.as_number() { ids.push(n as usize); } }
+            f.borrow_mut().adopt_sheets(node(1)?, &ids);
             JsValue::undefined()
         }
         "composed" => { let t = txt(2, cx)?; let v: Vec<NodeId> = { let f = f.borrow(); f.doc.composed_descendants(node(1)?).into_iter().filter(|n| t == "*" || f.doc.tag(*n) == t).collect() }; nodes(v, cx) }
@@ -534,6 +541,11 @@ mod tests {
             ("new URLSearchParams(new FormData(document.getElementById('f'))).toString()", "a=1+2&b=on&c=Y"),
             ("location.pathname + location.search", "/dir/page?q=1"),
             ("new URL('../x?y=1#z', location.href).href", "https://example.com/x?y=1#z"),
+            (r#"JSON.stringify(JSON.parse(' {"a":[1,-0,2.5e3,"x\\u00e9\\n\\"",{}],"b":{"a":null,"t":true},"a":7,"__proto__":1} '))"#, r#"{"a":7,"b":{"a":null,"t":true},"__proto__":1}"#),
+            (r#"JSON.parse('[1,-0,25e2,"\\u00e9\\n"]').map((v, i) => i == 1 ? Object.is(v, -0) : v).join('|')"#, "1|true|2500|\u{e9}\n"),
+            (r#"['{a:1}', '[1,]', '01', '"\\x"', '', '1 2', "{'a':1}", '[1', '{"a":1,}', 'nul', '"\t"', '1.'].map(s => { try { JSON.parse(s); return 'ok' } catch (e) { return e.name } }).filter(x => x != 'SyntaxError').length"#, "0"),
+            ("JSON.parse('{\"a\":[1,2]}', (k, v) => typeof v == 'number' ? v * 2 : v).a.join()", "2,4"),
+            ("(function f(a) { return a + 1 }).toString()", "function f(a) { return a + 1 }"),
             ("u = new URL('http://a.b/'); u.searchParams.set('k', 'v w'); u.href", "http://a.b/?k=v+w"),
             ("localStorage.setItem('k', 'v'); localStorage.k + localStorage.length + localStorage.getItem('none')", "v1null"),
             ("atob(btoa('hello')) + new TextDecoder().decode(new TextEncoder().encode('\u{e9}'))", "hello\u{e9}"),

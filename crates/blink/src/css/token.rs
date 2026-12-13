@@ -24,6 +24,20 @@ impl Tok {
     pub fn is(&self, c: char) -> bool { matches!(self, Tok::Delim(d) if *d == c) }
 }
 
+/// Returns a shared copy of a name. Stylesheets repeat the same few thousand names endlessly.
+pub fn intern(s: &str) -> Rc<str> {
+    thread_local!(static NAMES: std::cell::RefCell<std::collections::HashSet<Rc<str>>> = Default::default());
+    if s.len() > 40 { return s.into(); }
+    NAMES.with_borrow_mut(|n| {
+        if let Some(r) = n.get(s) { return r.clone(); }
+        // Drop names that no stylesheet uses any more before the table gets large.
+        if n.len() == n.capacity() && n.len() > 4096 { n.retain(|r| Rc::strong_count(r) > 1); }
+        let r: Rc<str> = s.into();
+        n.insert(r.clone());
+        r
+    })
+}
+
 struct Lexer<'a> { s: &'a [u8], src: &'a str, i: usize, depth: usize, in_range: bool }
 
 pub fn tokenize(src: &str) -> Vec<Tok> { Lexer { s: src.as_bytes(), src, i: 0, depth: 0, in_range: false }.list(None) }
@@ -45,6 +59,7 @@ impl Lexer<'_> {
             }
         }
         self.depth -= 1;
+        out.shrink_to_fit();
         out
     }
 
@@ -135,15 +150,15 @@ impl Lexer<'_> {
         if self.starts_num() {
             let n = self.number();
             if self.at(0) == b'%' { self.i += 1; return Some(Tok::Pct(n)); }
-            if self.starts_ident(0) { return Some(Tok::Dim(n, self.name().to_ascii_lowercase().into())); }
+            if self.starts_ident(0) { return Some(Tok::Dim(n, intern(&self.name().to_ascii_lowercase()))); }
             return Some(Tok::Num(n));
         }
-        if b == b'#' && (name_char(self.at(1)) || self.at(1) == b'\\') { self.i += 1; return Some(Tok::Hash(self.name().into())); }
-        if b == b'@' && self.starts_ident(1) { self.i += 1; return Some(Tok::AtWord(self.name().to_ascii_lowercase().into())); }
+        if b == b'#' && (name_char(self.at(1)) || self.at(1) == b'\\') { self.i += 1; return Some(Tok::Hash(intern(&self.name()))); }
+        if b == b'@' && self.starts_ident(1) { self.i += 1; return Some(Tok::AtWord(intern(&self.name().to_ascii_lowercase()))); }
         if self.starts_ident(0) {
             let n = self.name();
             if n.eq_ignore_ascii_case("unicode-range") { self.in_range = true; }
-            if self.at(0) != b'(' { return Some(Tok::Ident(n.into())); }
+            if self.at(0) != b'(' { return Some(Tok::Ident(intern(&n))); }
             self.i += 1;
             let lower = n.to_ascii_lowercase();
             if lower == "url" {
@@ -162,7 +177,7 @@ impl Lexer<'_> {
                 self.i = (self.i + 1).min(self.s.len());
                 return Some(Tok::Url(u.into()));
             }
-            return Some(Tok::Func(lower.into(), self.block(b')')));
+            return Some(Tok::Func(intern(&lower), self.block(b')')));
         }
         self.i += 1;
         Some(match b {
