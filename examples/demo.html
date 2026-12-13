@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rustium demo</title>
+<style>
+:root { --rust: #a8431a; --ink: #2b2320; --line: #e8ded5 }
+* { box-sizing: border-box }
+body { margin: 0; font-family: system-ui; color: var(--ink); background: #f7f3ee; line-height: 1.5 }
+header { background: linear-gradient(120deg, #3a2c25, var(--rust)); color: #fff; padding: 36px 48px }
+header h1 { margin: 0; font-size: 34px }
+main { display: grid; grid-template-columns: 2fr 1fr; gap: 24px; padding: 32px 48px }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 20px; box-shadow: 0 4px 16px rgba(58, 44, 37, .08) }
+.card h2 { margin: 0 0 12px; font-size: 18px }
+.stack { display: flex; flex-direction: column; gap: 24px }
+.row { display: flex; gap: 8px; margin-bottom: 12px }
+.row input { flex: 1; padding: 8px 12px; border: 1px solid #cbbfb4; border-radius: 8px; font: inherit }
+button { padding: 8px 16px; border: 0; border-radius: 8px; background: var(--rust); color: #fff; font: inherit; cursor: pointer }
+button:hover { background: #8d3614 }
+li.done { text-decoration: line-through; color: #9a8c82 }
+table { width: 100%; border-collapse: collapse }
+td, th { border: 1px solid var(--line); padding: 6px 10px; text-align: left }
+tr:nth-child(even) td { background: #fbf8f4 }
+</style>
+</head>
+<body>
+<header><h1>Rustium demo</h1><a href="https://example.com" style="color:#fff">A link to example.com</a></header>
+<main>
+  <section class="card">
+    <h2>To-do list (JavaScript)</h2>
+    <form class="row" id="form"><input id="new" placeholder="Add an item"><button>Add</button></form>
+    <ul id="list"><li>Parse HTML</li><li>Lay out the page</li></ul>
+    <p id="count"></p>
+  </section>
+  <div class="stack">
+    <section class="card"><h2>Controls</h2>
+      <label><input type="checkbox" checked> Checkbox</label><br>
+      <label><input type="radio" name="r" checked> One</label> <label><input type="radio" name="r"> Two</label>
+      <p><select id="pick"><option>Copper</option><option>Iron</option><option>Zinc</option></select> <output id="picked"></output></p>
+      <details><summary>More</summary>Hidden until opened.</details>
+    </section>
+    <section class="card"><h2>Table</h2><table><tr><th>Stage</th><th>Crate</th></tr><tr><td>Style</td><td>blink</td></tr><tr><td>Pixels</td><td>compositor</td></tr></table></section>
+  </div>
+</main>
+<script>
+const list = document.getElementById('list'), input = document.getElementById('new');
+const count = () => { document.getElementById('count').textContent = `${list.querySelectorAll('li:not(.done)').length} left`; };
+document.getElementById('form').addEventListener('submit', e => {
+  e.preventDefault();
+  if (!input.value.trim()) return;
+  const li = document.createElement('li');
+  li.textContent = input.value;
+  list.append(li);
+  input.value = '';
+  count();
+});
+list.addEventListener('click', e => { const li = e.target.closest('li'); if (li) { li.classList.toggle('done'); count(); } });
+document.getElementById('pick').addEventListener('change', e => { document.getElementById('picked').textContent = `You picked ${e.target.value}`; });
+count();
+</script>
+</body>
+</html>
