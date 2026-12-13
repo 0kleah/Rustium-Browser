@@ -1,12 +1,13 @@
 //! Tabs: navigation, resource loading, script scheduling, input handling and forms.
 mod forms;
 mod input;
+mod modules;
 pub mod pages;
 mod pool;
 
 pub use input::{Key, Popup};
 
-use bindings::{Action, FetchResult, Runtime, Services};
+use bindings::{prepare, Action, FetchResult, Runtime, Services};
 use blink::dom::{NodeId, ROOT};
 use blink::frame::{Frame, Resource};
 use gfx::image::{decode, Bitmap};
@@ -49,8 +50,10 @@ enum Msg {
     Document(Result<Response, String>),
     Style(String, Option<String>),
     Image(String, Option<Arc<Bitmap>>),
+    Font(String, Option<Arc<Vec<u8>>>),
     Script(NodeId, Option<String>),
     Fetch(f64, Result<Response, String>),
+    Module(String, Result<(bindings::ModuleSource, Vec<String>), String>),
 }
 
 /// Things the browser window has to act on.
@@ -63,7 +66,7 @@ struct Entry { req: Request, title: String, scroll: f32 }
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Push, Replace, Traverse(usize) }
 
-struct Script { node: NodeId, code: Option<Option<String>>, deferred: bool }
+struct Script { node: NodeId, code: Option<Option<String>>, deferred: bool, module: Option<String> }
 
 pub struct Tab {
     shared: Rc<Shared>,
@@ -81,6 +84,7 @@ pub struct Tab {
     pub scroll: f32,
     scripts: Vec<Script>,
     ran: HashSet<NodeId>,
+    graph: modules::Graph,
     outstanding: usize,
     styles_left: usize,
     committed: Instant,
@@ -99,7 +103,7 @@ impl Tab {
         let (tx, rx) = channel();
         let frame = Rc::new(RefCell::new(Frame::new("", Url::parse("about:blank").unwrap(), viewport)));
         Tab {
-            shared, frame, rt: None, tx, rx, page: 0, load: 0, pending: None, entries: vec![], index: 0, viewport, scroll: 0.0, scripts: vec![], ran: HashSet::new(), outstanding: 0, styles_left: 0,
+            shared, frame, rt: None, tx, rx, page: 0, load: 0, pending: None, entries: vec![], index: 0, viewport, scroll: 0.0, scripts: vec![], ran: HashSet::new(), graph: Default::default(), outstanding: 0, styles_left: 0,
             committed: Instant::now(), content_loaded: true, load_fired: true, refresh: None, restore: None, next_timer: None, events: vec![], popup: None, input: Default::default(),
         }
     }
@@ -197,6 +201,7 @@ impl Tab {
         self.scroll = 0.0;
         self.scripts.clear();
         self.ran.clear();
+        self.graph = Default::default();
         self.outstanding = 0;
         self.styles_left = 0;
         self.next_timer = None;
@@ -205,11 +210,12 @@ impl Tab {
         self.load_fired = false;
 
         let mut f = Frame::new(&html, url.clone(), self.viewport);
+        f.doc.attach_declarative_shadows();
         // With scripting on, <noscript> holds plain text.
         for n in f.doc.descendants(ROOT) { if f.doc.tag(n) == "noscript" { let h = f.doc.inner_html(n); f.doc.set_text(n, &h); } }
         if let Some(b) = image { f.add_image(url.as_str(), b); }
         self.refresh = meta_refresh(&f).map(|(s, u)| (Instant::now() + Duration::from_secs_f32(s), u));
-        let all = f.doc.descendants(ROOT);
+        let all = f.doc.composed_descendants(ROOT);
         let scripted = all.iter().any(|n| f.doc.tag(*n) == "script" || f.doc.el(*n).is_some_and(|e| e.attrs.iter().any(|a| a.0.starts_with("on"))));
         let scripts: Vec<NodeId> = all.into_iter().filter(|n| f.doc.tag(*n) == "script").collect();
         self.frame = Rc::new(RefCell::new(f));
@@ -230,22 +236,25 @@ impl Tab {
             let f = self.frame.borrow();
             let Some(e) = f.doc.el(n) else { return };
             let ty = e.attr("type").unwrap_or("").trim().to_ascii_lowercase();
-            // Modules are not supported, so `nomodule` fallbacks run instead.
-            if !(ty.is_empty() || ty.contains("javascript") || ty.contains("ecmascript")) { return; }
+            if ty == "module" || ty == "importmap" { drop(f); self.add_module_script(n, &ty, parsed); return; }
+            // `nomodule` marks fallbacks for browsers without module support.
+            if e.attr("nomodule").is_some() || !(ty.is_empty() || ty.contains("javascript") || ty.contains("ecmascript")) { return; }
             let src = e.attr("src").filter(|s| !s.trim().is_empty()).and_then(|s| f.resolve(s));
             (src, f.doc.text(n), e.attr("defer").is_some(), e.attr("async").is_some() || !parsed)
         };
         match src {
             Some(u) => {
                 self.outstanding += 1;
-                if !is_async { self.scripts.push(Script { node: n, code: None, deferred }); }
+                if !is_async { self.scripts.push(Script { node: n, code: None, deferred, module: None }); }
                 let req = Request::get(u, Purpose::Subresource(self.url()));
-                self.fetch(req, self.page, move |r| Msg::Script(n, r.ok().filter(|r| r.ok()).map(|r| r.text())));
+                self.fetch(req, self.page, move |r| Msg::Script(n, r.ok().filter(|r| r.ok()).map(|r| prepare(&r.text(), r.url.as_str(), false).code)));
             }
-            None if parsed => self.scripts.push(Script { node: n, code: Some(Some(code)), deferred: false }),
-            None => self.execute(n, Some(code), false),
+            None if parsed => { let code = self.prepare_inline(&code); self.scripts.push(Script { node: n, code: Some(Some(code)), deferred: false, module: None }) }
+            None => { let code = self.prepare_inline(&code); self.execute(n, Some(code), false) }
         }
     }
+
+    fn prepare_inline(&self, code: &str) -> String { prepare(code, self.frame.borrow().base_url().as_str(), false).code }
 
     fn execute(&mut self, n: NodeId, code: Option<String>, external: bool) {
         let ok = code.is_some();
@@ -261,6 +270,7 @@ impl Tab {
             if self.scripts[i].code.is_none() { return; }
             let s = self.scripts.remove(i);
             let external = self.frame.borrow().doc.attr(s.node, "src").is_some();
+            if let Some(u) = s.module { self.execute_module(s.node, &u, external); if self.page != page { return; } continue; }
             self.execute(s.node, s.code.unwrap(), external);
             if self.page != page { return; }
         }
@@ -308,6 +318,7 @@ impl Tab {
                         let req = Request { method, url, headers, body: body.map(String::into_bytes), purpose: Purpose::Fetch(self.url()) };
                         self.fetch(req, self.page, move |r| Msg::Fetch(id, r));
                     }
+                    Action::Import { id, base, spec } => self.import(id, &base, &spec),
                     Action::Activate(n) => self.activate(n, false),
                     Action::Submit { form, submitter } => self.submit(form, submitter, false),
                     Action::Focus(n) => self.set_focus(n),
@@ -374,8 +385,15 @@ impl Tab {
         let want = self.frame.borrow_mut().take_requests();
         let page = self.url();
         for r in want {
-            let (s, style) = match &r { Resource::Style(u) => (u.clone(), true), Resource::Image(u) => (u.clone(), false) };
+            let (s, style) = match &r { Resource::Style(u) => (u.clone(), true), Resource::Image(u) | Resource::Font(u) => (u.clone(), false) };
             let Ok(u) = Url::parse(&s) else { continue };
+            if matches!(r, Resource::Font(_)) {
+                self.outstanding += 1;
+                // Fonts follow CORS rules on the web; local pages may use local fonts.
+                let purpose = if page.scheme() == "file" { Purpose::Subresource(page.clone()) } else { Purpose::Fetch(page.clone()) };
+                self.fetch(Request::get(u, purpose), self.page, move |r| Msg::Font(s, r.ok().filter(|r| r.ok()).and_then(|r| std::panic::catch_unwind(|| gfx::font::decode_web_font(&r.body)).ok().flatten())));
+                continue;
+            }
             self.outstanding += 1;
             if style { self.styles_left += 1; }
             let req = Request::get(u, Purpose::Subresource(page.clone()));
@@ -395,6 +413,7 @@ impl Tab {
             changed = true;
             match m {
                 Msg::Style(u, t) => { self.outstanding -= 1; self.styles_left -= 1; self.frame.borrow_mut().add_style(&u, t.as_deref()); }
+                Msg::Font(u, d) => { self.outstanding -= 1; self.frame.borrow_mut().add_font(&u, d); }
                 Msg::Image(u, b) => {
                     self.outstanding -= 1;
                     let ok = b.is_some();
@@ -413,6 +432,7 @@ impl Tab {
                     if let Some(rt) = &mut self.rt { rt.fetch_done(i, r); }
                     self.run_actions();
                 }
+                Msg::Module(u, r) => self.module_loaded(u, r),
                 Msg::Document(_) => {}
             }
             self.run_scripts();

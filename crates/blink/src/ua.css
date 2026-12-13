@@ -55,3 +55,6 @@ details:not([open]) > :not(summary) { display: none }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; margin: auto; border: 1px solid black; padding: 1em; background: white; color: black }
 rt { display: none } rp { display: none }
 q::before { content: "\201C" } q::after { content: "\201D" }
+slot { display: contents }
+[popover]:not(:popover-open):not(dialog[open]) { display: none }
+[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: .25em; overflow: auto; color: black; background: white }

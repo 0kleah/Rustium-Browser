@@ -118,6 +118,13 @@ impl Tab {
             }
             "button" | "input" => {
                 let kind = if tag == "button" && !matches!(ty.as_str(), "button" | "reset") { "submit" } else { ty.as_str() };
+                let pop = { let f = self.frame.borrow(); f.doc.attr(t, "popovertarget").and_then(|i| f.doc.by_id(i)).map(|p| (p, f.doc.attr(t, "popovertargetaction").unwrap_or("toggle").to_string())) };
+                if let Some((p, action)) = pop {
+                    let mut f = self.frame.borrow_mut();
+                    let open = match action.as_str() { "show" => true, "hide" => false, _ => !f.doc.el(p).is_some_and(|e| e.popover_open) };
+                    f.doc.set_popover(p, open);
+                    return;
+                }
                 let form = self.form_of(t);
                 match (kind, form) {
                     ("submit" | "image", Some(f)) => self.submit(f, Some(t), true),

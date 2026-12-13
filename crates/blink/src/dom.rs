@@ -9,6 +9,9 @@ pub struct Element {
     pub value: Option<String>,
     pub checked: Option<bool>,
     pub scroll_top: f32,
+    pub popover_open: bool,
+    /// The element's shadow root, a `Fragment` listed in `Document::hosts`.
+    pub shadow: Option<NodeId>,
 }
 
 impl Element {
@@ -22,7 +25,13 @@ pub enum NodeData { Document, Fragment, Doctype(String), Element(Element), Text(
 #[derive(Clone, Debug)]
 pub struct Node { pub parent: Option<NodeId>, pub children: Vec<NodeId>, pub data: NodeData }
 
-pub struct Document { pub nodes: Vec<Node>, pub quirks: bool, pub version: u64 }
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub quirks: bool,
+    pub version: u64,
+    /// Shadow roots and the elements they belong to.
+    pub hosts: std::collections::HashMap<NodeId, NodeId>,
+}
 
 pub const ROOT: NodeId = 0;
 
@@ -32,7 +41,7 @@ impl Default for Document { fn default() -> Self { Self::new() } }
 
 impl Document {
     pub fn new() -> Self {
-        Document { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], quirks: false, version: 0 }
+        Document { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], quirks: false, version: 0, hosts: Default::default() }
     }
     pub fn create(&mut self, data: NodeData) -> NodeId {
         self.nodes.push(Node { parent: None, children: vec![], data });
@@ -74,7 +83,57 @@ impl Document {
     pub fn is_ancestor(&self, anc: NodeId, mut id: NodeId) -> bool {
         loop {
             if id == anc { return true; }
-            match self.nodes[id].parent { Some(p) => id = p, None => return false }
+            match self.composed_parent(id) { Some(p) => id = p, None => return false }
+        }
+    }
+    /// The parent, stepping from a shadow root to its host.
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> { self.nodes[id].parent.or_else(|| self.hosts.get(&id).copied()) }
+
+    pub fn attach_shadow(&mut self, host: NodeId) -> NodeId {
+        if let Some(r) = self.el(host).and_then(|e| e.shadow) { return r; }
+        let r = self.create(NodeData::Fragment);
+        if let Some(e) = self.el_mut(host) { e.shadow = Some(r); self.hosts.insert(r, host); self.touch(host); }
+        r
+    }
+    /// The shadow root that contains `id`, if any.
+    pub fn shadow_root_of(&self, mut id: NodeId) -> Option<NodeId> {
+        while let Some(p) = self.nodes[id].parent { id = p; }
+        self.hosts.contains_key(&id).then_some(id)
+    }
+    /// Light children of the host that a `<slot>` displays.
+    pub fn assigned(&self, slot: NodeId) -> Vec<NodeId> {
+        let Some(root) = self.shadow_root_of(slot) else { return vec![] };
+        let name = self.attr(slot, "name").unwrap_or("");
+        self.children(self.hosts[&root]).iter().copied().filter(|c| match &self.nodes[*c].data { NodeData::Element(e) => e.attr("slot").unwrap_or("") == name, NodeData::Text(_) => name.is_empty(), _ => false }).collect()
+    }
+    /// Children as displayed: shadow content replaces a host's own, and slots show what is assigned to them.
+    pub fn flat_children(&self, id: NodeId) -> std::borrow::Cow<'_, [NodeId]> {
+        if let Some(e) = self.el(id) {
+            if let Some(r) = e.shadow { return self.children(r).into(); }
+            if e.tag == "slot" && !self.hosts.is_empty() { let a = self.assigned(id); if !a.is_empty() { return a.into(); } }
+        }
+        self.children(id).into()
+    }
+    /// Like `descendants`, but also enters shadow trees.
+    pub fn composed_descendants(&self, id: NodeId) -> Vec<NodeId> {
+        if self.hosts.is_empty() { return self.descendants(id); }
+        let mut out = vec![];
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            if n != id { out.push(n); }
+            stack.extend(self.nodes[n].children.iter().rev());
+            if let Some(r) = self.el(n).and_then(|e| e.shadow) { stack.extend(self.nodes[r].children.iter().rev()); }
+        }
+        out
+    }
+    /// Turns `<template shadowrootmode>` into shadow roots.
+    pub fn attach_declarative_shadows(&mut self) {
+        for t in self.descendants(ROOT) {
+            if self.tag(t) != "template" || self.attr(t, "shadowrootmode").is_none() { continue; }
+            let Some(host) = self.parent(t).filter(|p| self.el(*p).is_some_and(|e| e.shadow.is_none())) else { continue };
+            let r = self.attach_shadow(host);
+            for c in self.children(t).to_vec() { self.append(r, c); }
+            self.detach(t);
         }
     }
     /// Inserts `child` into `parent` before `before` (or last). Returns false if that would form a cycle.
@@ -111,7 +170,7 @@ impl Document {
     pub fn closest(&self, mut id: NodeId, tags: &[&str]) -> Option<NodeId> {
         loop {
             if tags.contains(&self.tag(id)) { return Some(id); }
-            id = self.parent(id)?;
+            id = self.composed_parent(id)?;
         }
     }
 
@@ -134,7 +193,8 @@ impl Document {
         }
     }
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
-        let data = self.nodes[id].data.clone();
+        let mut data = self.nodes[id].data.clone();
+        if let NodeData::Element(e) = &mut data { e.shadow = None; }
         let copy = self.create(data);
         if deep {
             for c in self.nodes[id].children.clone() {
@@ -178,6 +238,13 @@ impl Document {
             }
         }
         if let Some(e) = self.el_mut(id) { e.checked = Some(on); }
+    }
+    /// Shows or hides a `popover` element. Returns false if nothing changed.
+    pub fn set_popover(&mut self, id: NodeId, open: bool) -> bool {
+        if self.attr(id, "popover").is_none() || self.el(id).is_some_and(|e| e.popover_open == open) { return false; }
+        self.version += 1;
+        if let Some(e) = self.el_mut(id) { e.popover_open = open; }
+        true
     }
     pub fn select_option(&mut self, select: NodeId, option: Option<NodeId>) {
         self.version += 1;

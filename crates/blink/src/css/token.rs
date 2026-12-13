@@ -24,9 +24,9 @@ impl Tok {
     pub fn is(&self, c: char) -> bool { matches!(self, Tok::Delim(d) if *d == c) }
 }
 
-struct Lexer<'a> { s: &'a [u8], src: &'a str, i: usize, depth: usize }
+struct Lexer<'a> { s: &'a [u8], src: &'a str, i: usize, depth: usize, in_range: bool }
 
-pub fn tokenize(src: &str) -> Vec<Tok> { Lexer { s: src.as_bytes(), src, i: 0, depth: 0 }.list(None) }
+pub fn tokenize(src: &str) -> Vec<Tok> { Lexer { s: src.as_bytes(), src, i: 0, depth: 0, in_range: false }.list(None) }
 
 fn name_start(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 }
 fn name_char(b: u8) -> bool { name_start(b) || b.is_ascii_digit() || b == b'-' }
@@ -124,6 +124,14 @@ impl Lexer<'_> {
         if self.src[self.i..].starts_with("<!--") { self.i += 4; return None; }
         if self.src[self.i..].starts_with("-->") { self.i += 3; return None; }
         if b == b'"' || b == b'\'' { return Some(Tok::Str(self.string(b).into())); }
+        if matches!(b, b';' | b'}') { self.in_range = false; }
+        // `U+0025-00FF` only means a range inside unicode-range; `u+a` is also a valid selector.
+        if self.in_range && matches!(b, b'u' | b'U') && self.at(1) == b'+' {
+            let start = self.i;
+            self.i += 2;
+            while self.at(0).is_ascii_hexdigit() || matches!(self.at(0), b'?' | b'-') { self.i += 1; }
+            return Some(Tok::Ident(self.src[start..self.i].into()));
+        }
         if self.starts_num() {
             let n = self.number();
             if self.at(0) == b'%' { self.i += 1; return Some(Tok::Pct(n)); }
@@ -134,6 +142,7 @@ impl Lexer<'_> {
         if b == b'@' && self.starts_ident(1) { self.i += 1; return Some(Tok::AtWord(self.name().to_ascii_lowercase().into())); }
         if self.starts_ident(0) {
             let n = self.name();
+            if n.eq_ignore_ascii_case("unicode-range") { self.in_range = true; }
             if self.at(0) != b'(' { return Some(Tok::Ident(n.into())); }
             self.i += 1;
             let lower = n.to_ascii_lowercase();

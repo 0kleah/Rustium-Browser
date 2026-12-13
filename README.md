@@ -26,13 +26,16 @@ Always use `--release`; debug builds are slow. Development and testing happen on
 - HTML with error recovery; CSS cascade, variables, nesting, layers, media queries, pseudo-elements
 - Block, inline, float, flex, grid, table and positioned layout
 - PNG, JPEG, GIF (first frame), WebP, BMP, ICO and SVG images; gradients, shadows, rounded corners, icon masks
-- JavaScript through [Boa](https://boajs.dev), with DOM, events, timers, `fetch`, XHR, storage, observers and custom elements
+- JavaScript through [Boa](https://boajs.dev), with DOM, events, timers, `fetch`, XHR, storage and observers
+- JavaScript modules, import maps and `import()`
+- Web components: custom elements, Shadow DOM, slots and constructed stylesheets
+- Web fonts: WOFF2, WOFF, TrueType and OpenType, including variable weights and `unicode-range`
 - Forms, cookies, redirects, CORS, HTTPS with certificate checks
 
 ## What does not
 
 - Video, audio, canvas, WebGL, iframes, web workers, WebSockets, service workers
-- JavaScript modules, web fonts, CSS animations and transitions, scaling and rotation transforms, `position: sticky`, dark mode
+- Icon fonts that rely on ligatures, CSS animations and transitions, scaling and rotation transforms, `position: sticky`, dark mode
 - Right-to-left and joined scripts such as Arabic display incorrectly
 - File downloads and uploads, text selection on pages, find in page, printing, extensions
 - Large web apps such as YouTube or Gmail. Some sites also block unknown browsers

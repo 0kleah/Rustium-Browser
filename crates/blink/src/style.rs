@@ -58,7 +58,7 @@ type Vars = Rc<HashMap<Rc<str>, Rc<Vec<Tok>>>>;
 /// Properties that children inherit.
 #[derive(Clone, Debug)]
 pub struct Inherited {
-    pub color: Color, pub families: Rc<Vec<String>>, pub font_size: f32, pub bold: bool, pub italic: bool, pub line_height: LineHeight,
+    pub color: Color, pub families: Rc<Vec<String>>, pub font_size: f32, pub weight: u16, pub italic: bool, pub font_scope: u32, pub line_height: LineHeight,
     pub text_align: TextAlign, pub transform: Transform, pub indent: Len, pub letter_spacing: f32, pub word_spacing: f32, pub white_space: WhiteSpace, pub break_word: bool,
     pub list_type: Rc<str>, pub list_inside: bool, pub visible: bool, pub cursor: Cursor, pub pointer_events: bool, pub border_collapse: bool, pub border_spacing: (f32, f32),
     pub fill: Option<Rc<str>>, pub stroke: Option<Rc<str>>, pub vars: Vars,
@@ -87,7 +87,7 @@ impl Default for ComputedStyle {
         const A: Len = Len::Auto;
         ComputedStyle {
             i: Inherited {
-                color: Color::BLACK, families: Rc::new(vec!["serif".into()]), font_size: 16.0, bold: false, italic: false, line_height: LineHeight::Normal, text_align: TextAlign::Start,
+                color: Color::BLACK, families: Rc::new(vec!["serif".into()]), font_size: 16.0, weight: 400, italic: false, font_scope: 0, line_height: LineHeight::Normal, text_align: TextAlign::Start,
                 transform: Transform::None, indent: Z, letter_spacing: 0.0, word_spacing: 0.0, white_space: WhiteSpace { collapse: true, newlines: false, wrap: true }, break_word: false,
                 list_type: "disc".into(), list_inside: false, visible: true, cursor: Cursor::Auto, pointer_events: true, border_collapse: false, border_spacing: (0.0, 0.0),
                 fill: None, stroke: None, vars: Default::default(),
@@ -108,7 +108,7 @@ impl Default for ComputedStyle {
 
 impl ComputedStyle {
     pub fn child_of(parent: &ComputedStyle) -> Self { ComputedStyle { i: parent.i.clone(), ..Default::default() } }
-    pub fn font(&self) -> FontKey { FontKey { families: self.i.families.clone(), bold: self.i.bold, italic: self.i.italic } }
+    pub fn font(&self) -> FontKey { FontKey { families: self.i.families.clone(), weight: self.i.weight, italic: self.i.italic, scope: self.i.font_scope } }
     pub fn border(&self, side: usize) -> f32 { if self.border_style[side] == BorderStyle::None { 0.0 } else { self.border_width[side] } }
     pub fn line_height(&self) -> f32 {
         match self.i.line_height {
@@ -146,7 +146,7 @@ fn ancestor_needs(s: &Selector) -> Vec<u8> {
 }
 
 #[derive(Default)]
-struct Index { id: HashMap<String, Vec<Entry>>, class: HashMap<String, Vec<Entry>>, tag: HashMap<String, Vec<Entry>>, other: Vec<Entry> }
+struct Index { id: HashMap<String, Vec<Entry>>, class: HashMap<String, Vec<Entry>>, tag: HashMap<String, Vec<Entry>>, other: Vec<Entry>, host: Vec<Entry>, slotted: Vec<Entry> }
 
 pub struct Engine { index: Index, media: Media }
 
@@ -175,7 +175,9 @@ impl Engine {
                     // File the rule under its most selective key so most elements never test it.
                     let last = &s.parts[0].0;
                     let find = |f: &dyn Fn(&Simple) -> Option<String>| last.iter().find_map(f);
-                    if let Some(k) = find(&|s| if let Simple::Id(i) = s { Some(i.clone()) } else { None }) { ix.id.entry(k).or_default().push(e); }
+                    if s.slotted.is_some() { ix.slotted.push(e); }
+                    else if s.targets_host() { ix.host.push(e); }
+                    else if let Some(k) = find(&|s| if let Simple::Id(i) = s { Some(i.clone()) } else { None }) { ix.id.entry(k).or_default().push(e); }
                     else if let Some(k) = find(&|s| if let Simple::Class(i) = s { Some(i.to_ascii_lowercase()) } else { None }) { ix.class.entry(k).or_default().push(e); }
                     else if let Some(k) = find(&|s| if let Simple::Tag(i) = s { Some(i.clone()) } else { None }) { ix.tag.entry(k).or_default().push(e); }
                     else { ix.other.push(e); }
@@ -186,28 +188,41 @@ impl Engine {
     }
 
     /// Computes styles for every element under the root.
-    pub fn style_tree(&self, doc: &Document, st: &MatchState) -> HashMap<NodeId, Styled> {
+    pub fn media(&self) -> Media { self.media }
+
+    /// `fonts` selects which page's web fonts apply.
+    pub fn style_tree(&self, doc: &Document, st: &MatchState, fonts: u32, shadows: &HashMap<NodeId, Rc<Engine>>) -> HashMap<NodeId, Styled> {
         let mut out = HashMap::new();
-        let root = ComputedStyle::default();
+        let mut root = ComputedStyle::default();
+        root.i.font_scope = fonts;
         let mut shared = Shared::new();
         let mut stack: Vec<(NodeId, Rc<ComputedStyle>, f32, Filter)> = doc.children(ROOT).iter().map(|c| (*c, Rc::new(root.clone()), 16.0, [0; 4])).collect();
         while let Some((n, parent, rem, filter)) = stack.pop() {
             let Some(e) = doc.el(n) else { continue };
-            let s = self.style(doc, n, &parent, rem, st, &mut shared, &filter);
+            let s = {
+                // Each shadow tree is styled by its own sheets.
+                let root = if shadows.is_empty() { None } else { doc.shadow_root_of(n) };
+                let own = root.and_then(|r| shadows.get(&r)).map_or(self, |e| e);
+                let st = MatchState { host: root.map(|r| doc.hosts[&r]), ..*st };
+                let inner = e.shadow.and_then(|r| shadows.get(&r)).map(|e| &**e);
+                let slot = if shadows.is_empty() { None } else { slot_of(doc, n).and_then(|s| Some((s, &**shadows.get(&doc.shadow_root_of(s)?)?))) };
+                own.style(doc, n, &parent, rem, &st, &mut shared, &filter, inner, slot)
+            };
             let rem = if doc.parent(n) == Some(ROOT) { s.own.i.font_size } else { rem };
             if s.own.display != Display::None {
                 let mut f = filter;
                 add(&mut f, bit(0, &e.tag));
                 if let Some(i) = e.attr("id") { add(&mut f, bit(1, i)); }
                 for c in e.classes() { add(&mut f, bit(2, c)); }
-                for c in doc.children(n) { stack.push((*c, s.own.clone(), rem, f)); }
+                for c in doc.flat_children(n).iter() { stack.push((*c, s.own.clone(), rem, f)); }
             }
             out.insert(n, s);
         }
         out
     }
 
-    fn style<'e>(&'e self, doc: &Document, n: NodeId, parent: &Rc<ComputedStyle>, rem: f32, st: &MatchState, shared: &mut Shared, filter: &Filter) -> Styled {
+    #[allow(clippy::too_many_arguments)]
+    fn style<'e>(&'e self, doc: &Document, n: NodeId, parent: &Rc<ComputedStyle>, rem: f32, st: &MatchState, shared: &mut Shared, filter: &Filter, inner: Option<&'e Engine>, slot: Option<(NodeId, &'e Engine)>) -> Styled {
         let e = doc.el(n).unwrap();
         let mut hits: Vec<&'e Entry> = vec![];
         let mut scan = |l: Option<&'e Vec<Entry>>| if let Some(l) = l { hits.extend(l.iter().filter(|r| r.needs.iter().all(|b| has(filter, *b)) && r.sel.matches(doc, n, st))); };
@@ -216,7 +231,15 @@ impl Engine {
         for c in e.classes() { let c = c.to_ascii_lowercase(); if !seen.contains(&c) { scan(self.index.class.get(&c)); seen.push(c); } }
         scan(self.index.tag.get(&e.tag));
         scan(Some(&self.index.other));
-        hits.sort_by_key(|r| (r.origin, r.layer, r.sel.specificity, r.order));
+        // Rules from inside a component rank below those of the tree the element lives in.
+        let outer = hits.len();
+        if let Some(i) = inner { let st = MatchState { host: Some(n), ..*st }; hits.extend(i.index.host.iter().filter(|r| r.sel.matches(doc, n, &st))); }
+        if let Some((s, i)) = slot {
+            let st = MatchState { host: doc.shadow_root_of(s).map(|r| doc.hosts[&r]), ..*st };
+            hits.extend(i.index.slotted.iter().filter(|r| r.sel.matches(doc, s, &st) && r.sel.slotted.iter().flatten().any(|x| x.matches(doc, n, &st))));
+        }
+        let component: Vec<*const Entry> = hits[outer..].iter().map(|r| *r as *const Entry).collect();
+        hits.sort_by_key(|r| (r.origin, !component.contains(&(*r as *const Entry)), r.layer, r.sel.specificity, r.order));
 
         let hints = presentational(doc, n);
         let inline = e.attr("style").map(parse_decls).unwrap_or_default();
@@ -315,6 +338,13 @@ fn substitute(t: &[Tok], vars: &Vars, depth: usize, out: &mut Vec<Tok>) -> Optio
     Some(())
 }
 
+/// The slot that displays `n`, when its parent is a shadow host.
+pub fn slot_of(doc: &Document, n: NodeId) -> Option<NodeId> {
+    let root = doc.el(doc.parent(n)?)?.shadow?;
+    let name = doc.attr(n, "slot").unwrap_or("");
+    doc.descendants(root).into_iter().find(|s| doc.tag(*s) == "slot" && doc.attr(*s, "name").unwrap_or("") == name)
+}
+
 /// Maps legacy attributes (`bgcolor`, `width`, ...) to declarations.
 fn presentational(doc: &Document, n: NodeId) -> Vec<Decl> {
     let e = doc.el(n).unwrap();
@@ -401,6 +431,19 @@ fn border_style(i: &str) -> Option<BorderStyle> {
         "inset" | "groove" => BorderStyle::Inset, "outset" | "ridge" => BorderStyle::Outset, _ => return None })
 }
 
+fn weight(t: &Tok, parent: u16) -> Option<u16> {
+    Some(match t {
+        Tok::Num(n) if (1.0..=1000.0).contains(n) => *n as u16,
+        Tok::Ident(i) => match &**i {
+            "normal" => 400, "bold" => 700,
+            "bolder" => if parent < 350 { 400 } else if parent < 550 { 700 } else { 900 },
+            "lighter" => if parent < 550 { 100 } else if parent < 750 { 400 } else { 700 },
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 fn align(t: &[Tok]) -> Option<Align> {
     t.iter().rev().find_map(|t| t.ident()).and_then(|i| Some(match i {
         "auto" => Align::Auto, "normal" => Align::Normal, "start" | "flex-start" | "left" | "self-start" => Align::Start, "end" | "flex-end" | "right" | "self-end" => Align::End,
@@ -446,7 +489,7 @@ impl Applier<'_> {
             if name == "border" || name.strip_prefix("border-") == Some(side) { self.s.border_width[i] = f.border_width[i]; self.s.border_style[i] = f.border_style[i]; self.s.border_color[i] = f.border_color[i]; }
         }
         cp! {
-            "color" => i.color, "font-family" => i.families, "font-size" => i.font_size, "font-weight" => i.bold, "font-style" => i.italic, "line-height" => i.line_height,
+            "color" => i.color, "font-family" => i.families, "font-size" => i.font_size, "font-weight" => i.weight, "font-style" => i.italic, "line-height" => i.line_height,
             "text-align" => i.text_align, "text-transform" => i.transform, "letter-spacing" => i.letter_spacing, "white-space" => i.white_space, "visibility" => i.visible, "cursor" => i.cursor,
             "list-style" | "list-style-type" => i.list_type, "border-collapse" => i.border_collapse, "border-spacing" => i.border_spacing, "fill" => i.fill, "stroke" => i.stroke, "pointer-events" => i.pointer_events,
             "display" => display, "position" => position, "float" => float, "width" => width, "height" => height, "min-width" => min_width, "min-height" => min_height,
@@ -457,7 +500,7 @@ impl Applier<'_> {
         }
         match name {
             "background" => { self.s.bg_color = f.bg_color; self.s.bg = f.bg.clone(); }
-            "font" => { let v = f.i.clone(); let d = &mut self.s.i; d.families = v.families; d.font_size = v.font_size; d.bold = v.bold; d.italic = v.italic; d.line_height = v.line_height; }
+            "font" => { let v = f.i.clone(); let d = &mut self.s.i; d.families = v.families; d.font_size = v.font_size; d.weight = v.weight; d.italic = v.italic; d.line_height = v.line_height; }
             "text-decoration" | "text-decoration-line" => { self.s.underline = f.underline; self.s.line_through = f.line_through; self.s.overline = f.overline; }
             "flex" => { self.s.grow = f.grow; self.s.shrink = f.shrink; self.s.basis = f.basis.clone(); }
             _ => {}
@@ -508,15 +551,15 @@ impl Applier<'_> {
             "stroke" => self.s.i.stroke = Some(to_css(v).into()),
             "font-size" => self.s.i.font_size = self.font_size(first)?,
             "font-family" => self.s.i.families = Rc::new(families(v)),
-            "font-weight" => self.s.i.bold = match first { Tok::Num(n) => *n >= 600.0, _ => match kw { "bold" | "bolder" => true, "normal" | "lighter" => false, _ => return None } },
+            "font-weight" => self.s.i.weight = weight(first, self.parent.i.weight)?,
             "font-style" => self.s.i.italic = matches!(kw, "italic" | "oblique"),
             "line-height" => self.s.i.line_height = self.line_height(v)?,
             "font" => {
                 let size = w.iter().position(|t| !matches!(t, Tok::Num(_)) && self.font_size(t).is_some())?;
                 let d = &mut self.s.i;
-                d.bold = false; d.italic = false; d.line_height = LineHeight::Normal;
+                d.weight = 400; d.italic = false; d.line_height = LineHeight::Normal;
                 for t in &w[..size] {
-                    match t { Tok::Num(n) => d.bold = *n >= 600.0, Tok::Ident(i) => match &**i { "bold" | "bolder" => d.bold = true, "italic" | "oblique" => d.italic = true, _ => {} }, _ => {} }
+                    if let Some(w) = weight(t, self.parent.i.weight) { if t.ident() != Some("normal") { d.weight = w; } } else if matches!(t.ident(), Some("italic" | "oblique")) { d.italic = true; }
                 }
                 self.s.i.font_size = self.font_size(w[size])?;
                 self.u.em = self.s.i.font_size;
@@ -881,7 +924,7 @@ mod tests {
     fn styled(html: &str, css: &str) -> (Document, HashMap<NodeId, Styled>) {
         let d = parse_document(html);
         let e = Engine::new(&[Rc::new(parse_sheet(css))], Media { width: 800.0, height: 600.0, dark: false });
-        let s = e.style_tree(&d, &MatchState::default());
+        let s = e.style_tree(&d, &MatchState::default(), 0, &HashMap::new());
         (d, s)
     }
     fn one(html: &str, css: &str, tag: &str) -> ComputedStyle { let (d, s) = styled(html, css); (*s[&d.find_tag(tag).unwrap()].own).clone() }
@@ -910,7 +953,7 @@ mod tests {
     }
     #[test] fn shorthands() {
         let s = one("<p>", "p{font:italic bold 12px/2 Foo, 'Bar Baz', serif;flex:1;background:url(x.png) no-repeat center/cover #123;border-left:2px dashed}", "p");
-        assert!(s.i.bold && s.i.italic && s.i.font_size == 12.0 && s.i.line_height == LineHeight::Num(2.0));
+        assert!(s.i.weight == 700 && s.i.italic && s.i.font_size == 12.0 && s.i.line_height == LineHeight::Num(2.0));
         assert_eq!(*s.i.families, ["Foo", "Bar Baz", "serif"]);
         assert_eq!((s.grow, s.basis.clone()), (1.0, Len::ZERO));
         assert_eq!((s.bg_color, s.bg[0].size.clone(), s.bg[0].repeat), (Color::hex(0x112233), BgSize::Cover, (false, false)));

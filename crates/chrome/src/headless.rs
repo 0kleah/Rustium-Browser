@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 const HELP: &str = "Usage: rustium [ADDRESS]
        rustium [--screenshot FILE.png] [--dump-text] [--eval JS] [--console] [--size WxH] [--full] [--scale N] [--timeout SECONDS] ADDRESS";
 
+fn js_string(s: &str) -> String { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "")) }
+
 pub fn run(args: &[String]) -> i32 {
     let (mut shot, mut text, mut console, mut full, mut eval, mut addr) = (None, false, false, false, None, None);
     let (mut w, mut h, mut scale, mut timeout) = (1280.0f32, 800.0f32, 1.0f32, 20.0f32);
@@ -43,7 +45,15 @@ pub fn run(args: &[String]) -> i32 {
         if start.elapsed() > Duration::from_secs_f32(timeout) { eprintln!("Timed out; using what has loaded so far. {}", tab.describe()); break; }
         std::thread::sleep(Duration::from_millis(5));
     }
-    if let Some(js) = eval { println!("{}", tab.eval(&js)); tab.update(); }
+    if let Some(js) = eval {
+        // Promises are awaited for a few seconds.
+        let first = tab.eval(&format!("globalThis.__result = undefined; var __v = (0, eval)({}); if (__v instanceof Promise) __v.then(v => {{ __result = String(v) }}, e => {{ __result = 'error: ' + e }}); else __result = String(__v); __result", js_string(&js)));
+        let mut out = first;
+        let start = Instant::now();
+        while out == "undefined" && start.elapsed() < Duration::from_secs(5) { tab.update(); out = tab.eval("__result"); std::thread::sleep(Duration::from_millis(5)); }
+        println!("{out}");
+        tab.update();
+    }
     if text { println!("{}", tab.eval("document.body ? document.body.innerText : ''")); }
     if let Some(path) = shot {
         let f = tab.frame.borrow();

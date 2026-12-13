@@ -17,7 +17,7 @@ impl Pool {
                 let job = rx.lock().unwrap().recv();
                 match job { Ok(j) => { let _ = catch_unwind(AssertUnwindSafe(j)); } Err(_) => return }
             };
-            std::thread::Builder::new().name("net".into()).stack_size(8 << 20).spawn(work).expect("cannot start a worker thread");
+            std::thread::Builder::new().name("net".into()).stack_size(64 << 20).spawn(work).expect("cannot start a worker thread");
         }
         Pool { tx }
     }

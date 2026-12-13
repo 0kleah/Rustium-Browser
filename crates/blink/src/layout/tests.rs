@@ -11,7 +11,7 @@ fn lay(html: &str) -> T {
     let doc = parse_document(&format!("<!DOCTYPE html>{html}"));
     let mut css = String::from("body{margin:0;font-size:10px;line-height:20px}");
     for n in doc.descendants(0) { if doc.tag(n) == "style" { css.push_str(&doc.text(n)); } }
-    let styles = Engine::new(&[Rc::new(parse_sheet(&css))], Media { width: 800.0, height: 600.0, dark: false }).style_tree(&doc, &MatchState::default());
+    let styles = Engine::new(&[Rc::new(parse_sheet(&css))], Media { width: 800.0, height: 600.0, dark: false }).style_tree(&doc, &MatchState::default(), 0, &Default::default());
     let mut root = build(&BuildInput { doc: &doc, styles: &styles, image_size: &|_| Some((100.0, 50.0)) }).unwrap();
     layout_root(&mut root, 800.0, 600.0);
     T { doc, root }
@@ -103,6 +103,25 @@ impl T {
     let t = lay("<img id=a style='width:50px'><img id=b height=100><div style='width:40px'><img id=c style='max-width:100%;height:auto;display:block'></div>");
     assert_eq!((t.r("a").3, t.r("b").2), (25.0, 200.0));
     assert_eq!((t.r("c").2, t.r("c").3), (40.0, 20.0));
+}
+#[test] fn shadow_trees_are_slotted_and_styles_stay_scoped() {
+    use crate::frame::Frame;
+    let html = "<!DOCTYPE html><style>body{margin:0}p{height:10px;margin:0}x-a{color:red}</style><x-a id=h><template shadowrootmode=open><style>:host{display:block;padding:5px;color:blue;width:200px}p{height:30px}::slotted(b){display:block;height:7px}:host([on]) i{height:1px}i{display:block;height:2px}</style>\
+        <p id=s></p><slot name=t>fallback</slot><slot></slot><i id=i></i></template><b id=l></b><p id=q></p></x-a><p id=o></p>";
+    let mut f = Frame::new(html, url::Url::parse("https://a.b/").unwrap(), (800.0, 600.0));
+    f.doc.attach_declarative_shadows();
+    f.update();
+    let all = f.doc.composed_descendants(0);
+    let id = |i: &str| all.iter().copied().find(|n| f.doc.attr(*n, "id") == Some(i)).unwrap();
+    let h = |i: &str| f.rect_of(id(i)).unwrap().h;
+    assert_eq!((h("s"), h("l"), h("q"), h("o"), h("i")), (30.0, 7.0, 10.0, 10.0, 2.0));
+    assert_eq!(f.rect_of(id("h")).unwrap().w, 210.0);
+    assert_eq!(f.styles[&id("h")].own.i.color, gfx::Color::rgb(255, 0, 0), "page rules beat :host");
+    assert!(f.doc.by_id("s").is_none(), "shadow content is hidden from the document");
+    let host = id("h");
+    f.doc.set_attr(host, "on", "");
+    f.update();
+    assert_eq!(f.rect_of(all.iter().copied().find(|n| f.doc.attr(*n, "id") == Some("i")).unwrap()).unwrap().h, 1.0);
 }
 #[test] fn closed_details_hide_their_text() {
     let t = lay("<details id=a><summary>s</summary>hidden <p>x</p></details><details id=b open><summary>s</summary>shown</details>");

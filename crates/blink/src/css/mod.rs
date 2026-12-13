@@ -14,7 +14,11 @@ pub struct Decl { pub name: Rc<str>, pub value: Rc<Vec<Tok>>, pub important: boo
 pub struct Rule { pub selectors: Vec<Selector>, pub decls: Rc<Vec<Decl>>, pub media: Vec<Rc<Vec<Tok>>>, pub layer: Option<u32> }
 
 #[derive(Debug, Clone, Default)]
-pub struct Sheet { pub rules: Vec<Rule>, pub imports: Vec<String>, pub layers: Vec<String> }
+pub struct Sheet { pub rules: Vec<Rule>, pub imports: Vec<String>, pub layers: Vec<String>, pub fonts: Vec<FontFace> }
+
+/// An `@font-face` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFace { pub family: String, pub url: String, pub weight: (u16, u16), pub italic: bool, pub ranges: Vec<(u32, u32)> }
 
 /// What media queries are evaluated against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,9 +96,34 @@ fn at_rule(p: &[Tok], b: &[Tok], cx: &mut Ctx, parent: Option<&[Tok]>, media: &[
             layer_id(cx, full.clone());
             inner(cx, media, &full);
         }
+        "font-face" => if let Some(f) = font_face(&body(b).0) { cx.sheet.fonts.push(f); },
         "scope" | "starting-style" | "container" => {}
         _ => {}
     }
+}
+
+fn font_face(d: &[Decl]) -> Option<FontFace> {
+    // Later declarations win; an older browser's `src` usually comes first.
+    let get = |n: &str| d.iter().rev().find(|d| &*d.name == n).map(|d| d.value.as_slice());
+    let family = match get("font-family")? { [Tok::Str(s)] => s.to_string(), t => t.iter().filter_map(|t| t.ident()).collect::<Vec<_>>().join(" ") };
+    let usable = |part: &&[Tok]| -> bool {
+        let format = part.iter().find_map(|t| match t { Tok::Func(n, a) if &**n == "format" => Some(token::to_css(a).to_ascii_lowercase()), _ => None });
+        format.is_none_or(|f| ["woff", "truetype", "opentype"].iter().any(|k| f.contains(k)))
+    };
+    let url = split(get("src")?, ',').into_iter().filter(usable).find_map(|p| match p.first()? { Tok::Url(u) if !u.contains(".eot") && !u.contains(".svg") => Some(u.to_string()), _ => None })?;
+    let w: Vec<u16> = get("font-weight").unwrap_or(&[]).iter().filter_map(|t| match t { Tok::Num(n) => Some(*n as u16), Tok::Ident(i) if &**i == "bold" => Some(700), Tok::Ident(i) if &**i == "normal" => Some(400), _ => None }).collect();
+    let weight = match w.as_slice() { [] => (400, 400), [a] => (*a, *a), [a, b, ..] => (*a.min(b), *a.max(b)) };
+    let italic = get("font-style").and_then(|t| t.first()?.ident()).is_some_and(|i| i == "italic" || i == "oblique");
+    Some(FontFace { family, url, weight, italic, ranges: get("unicode-range").map(|t| unicode_ranges(&token::to_css(t))).unwrap_or_default() })
+}
+
+/// Parses `U+0-FF, U+4??`.
+fn unicode_ranges(s: &str) -> Vec<(u32, u32)> {
+    s.split(',').filter_map(|p| {
+        let p = p.trim().strip_prefix(['u', 'U'])?.trim_start_matches('+');
+        let hex = |s: &str| u32::from_str_radix(s, 16).ok();
+        match p.split_once('-') { Some((a, b)) => Some((hex(a)?, hex(b)?)), None => Some((hex(&p.replace('?', "0"))?, hex(&p.replace('?', "F"))?)) }
+    }).collect()
 }
 
 fn style_rule(prelude: &[Tok], b: &[Tok], cx: &mut Ctx, parent: Option<&[Tok]>, media: &[Rc<Vec<Tok>>], layer: &str) {
@@ -301,6 +330,13 @@ mod tests {
         assert_eq!(s.rules[0].decls.len(), 2);
         assert!(s.rules[0].decls[1].important);
         for junk in ["", "}", "a{", "a{b", "a{b:", "@", "/*", "\"", "\\", "a{b:url(", "é{é:é}", &"(".repeat(10_000)] { parse_sheet(junk); }
+    }
+    #[test] fn font_faces() {
+        let s = parse_sheet("@font-face{font-family:'A B';src:url(a.eot);src:local(x),url(a.eot?#iefix) format('embedded-opentype'),url(a.woff2) format('woff2'),url(a.ttf);font-weight:100 900;font-style:italic;unicode-range:U+0000-00FF, U+0131, U+4??,u+1e00-1E9f,U+0025-00FF}\
+            @font-face{font-family:C;src:url(data:font/woff2;base64,AAA=);font-weight:bold} @font-face{font-family:D;src:local(d)}");
+        assert_eq!(s.fonts.len(), 2);
+        assert_eq!(s.fonts[0], FontFace { family: "A B".into(), url: "a.woff2".into(), weight: (100, 900), italic: true, ranges: vec![(0, 0xff), (0x131, 0x131), (0x400, 0x4ff), (0x1e00, 0x1e9f), (0x25, 0xff)] });
+        assert_eq!((s.fonts[1].weight, s.fonts[1].ranges.len()), ((700, 700), 0));
     }
     #[test] fn nesting() {
         let s = parse_sheet(".a { color: red; &:hover { color: blue } .b { x: y } @media (min-width: 1px) { z: w } }");

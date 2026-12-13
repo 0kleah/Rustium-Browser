@@ -16,7 +16,10 @@ pub enum Simple {
     Class(String),
     Attr { name: String, op: char, value: String, ci: bool },
     Nth { a: i32, b: i32, last: bool, of_type: bool },
-    OnlyChild, OnlyOfType, Root, Empty, Link, Hover, Focus, Active, Checked, Disabled, Enabled, Required, Optional, PlaceholderShown,
+    OnlyChild, OnlyOfType, Root, Empty, Link, Hover, Focus, FocusWithin, PopoverOpen, Active, Checked, Disabled, Enabled, Required, Optional, PlaceholderShown,
+    /// `:host` or `:host(...)`.
+    Host(Option<Vec<Selector>>),
+    HostContext(Vec<Selector>),
     Is(Vec<Selector>),
     Not(Vec<Selector>),
     Has(Vec<(Comb, Selector)>),
@@ -26,10 +29,12 @@ pub enum Simple {
 
 /// Compounds are stored right to left; each `Comb` links to the next entry.
 #[derive(Debug, Clone)]
-pub struct Selector { pub parts: Vec<(Vec<Simple>, Comb)>, pub pseudo: Pseudo, pub specificity: u32 }
+pub struct Selector { pub parts: Vec<(Vec<Simple>, Comb)>, pub pseudo: Pseudo, pub specificity: u32, /// The argument of `::slotted()`; `parts` then describe the slot.
+    pub slotted: Option<Vec<Selector>> }
 
 #[derive(Default, Clone, Copy)]
-pub struct MatchState { pub hover: Option<NodeId>, pub focus: Option<NodeId>, pub active: Option<NodeId> }
+pub struct MatchState { pub hover: Option<NodeId>, pub focus: Option<NodeId>, pub active: Option<NodeId>, /// The host whose shadow styles are being matched.
+    pub host: Option<NodeId> }
 
 /// Parses a selector list; `None` if any selector is invalid, as CSS requires.
 pub fn parse_list(toks: &[Tok]) -> Option<Vec<Selector>> { split(toks, ',').into_iter().map(parse).collect() }
@@ -40,7 +45,15 @@ fn combinator(t: &Tok) -> Option<Comb> {
 }
 
 fn parse(toks: &[Tok]) -> Option<Selector> {
-    let toks = trim(toks);
+    let mut toks = trim(toks);
+    let mut slotted = None;
+    if let Some(i) = toks.iter().position(|t| matches!(t, Tok::Func(n, _) if &**n == "slotted")) {
+        // Only a pseudo-element such as ::before may follow, and those are not supported here.
+        if i + 1 != toks.len() || i < 2 { return None; }
+        if let Tok::Func(_, a) = &toks[i] { slotted = Some(parse_list(a)?); }
+        toks = trim(&toks[..i - 2]);
+        if toks.is_empty() { toks = &[Tok::Delim('*')]; }
+    }
     let mut parts: Vec<(Vec<Simple>, Comb)> = vec![];
     let mut cur: Vec<Simple> = vec![];
     let mut comb = Comb::Descendant;
@@ -66,7 +79,8 @@ fn parse(toks: &[Tok]) -> Option<Selector> {
     parts.reverse();
     let mut spec = parts.iter().flat_map(|(s, _)| s).map(specificity).sum::<u32>();
     if pseudo != Pseudo::None { spec += 1; }
-    Some(Selector { parts, pseudo, specificity: spec })
+    if let Some(l) = &slotted { spec += 1 + l.iter().map(|s| s.specificity).max().unwrap_or(0); }
+    Some(Selector { parts, pseudo, specificity: spec, slotted })
 }
 
 fn specificity(s: &Simple) -> u32 {
@@ -74,6 +88,7 @@ fn specificity(s: &Simple) -> u32 {
         Simple::Any => 0,
         Simple::Tag(_) => 1,
         Simple::Id(_) => 1 << 16,
+        Simple::Host(Some(l)) | Simple::HostContext(l) => (1 << 8) + l.iter().map(|s| s.specificity).max().unwrap_or(0),
         Simple::Is(l) | Simple::Not(l) => l.iter().map(|s| s.specificity).max().unwrap_or(0),
         Simple::Has(l) => l.iter().map(|s| s.1.specificity).max().unwrap_or(0),
         _ => 1 << 8,
@@ -126,12 +141,15 @@ fn simple(t: &[Tok], out: &mut Vec<Simple>, pseudo: &mut Pseudo) -> Option<usize
                         "last-of-type" => nth(0, 1, true, true),
                         "only-child" => Simple::OnlyChild,
                         "only-of-type" => Simple::OnlyOfType,
-                        "root" | "host" => Simple::Root,
+                        "root" => Simple::Root,
+                        "host" => Simple::Host(None),
                         "scope" => Simple::Any,
                         "empty" => Simple::Empty,
                         "link" | "any-link" => Simple::Link,
                         "hover" => Simple::Hover,
-                        "focus" | "focus-visible" | "focus-within" => Simple::Focus,
+                        "focus" | "focus-visible" => Simple::Focus,
+                        "focus-within" => Simple::FocusWithin,
+                        "popover-open" => Simple::PopoverOpen,
                         "active" => Simple::Active,
                         "checked" => Simple::Checked,
                         "disabled" => Simple::Disabled,
@@ -141,7 +159,7 @@ fn simple(t: &[Tok], out: &mut Vec<Simple>, pseudo: &mut Pseudo) -> Option<usize
                         "placeholder-shown" => Simple::PlaceholderShown,
                         "defined" => Simple::Any,
                         "visited" | "target" | "indeterminate" | "invalid" | "valid" | "user-invalid" | "user-valid" | "fullscreen" | "autofill" | "modal"
-                            | "popover-open" | "read-only" | "read-write" | "default" | "in-range" | "out-of-range" | "target-within" | "open" => Simple::Never,
+                            | "read-only" | "read-write" | "default" | "in-range" | "out-of-range" | "target-within" | "open" => Simple::Never,
                         _ if n.starts_with("-webkit-") || n.starts_with("-moz-") => Simple::Never,
                         _ => return None,
                     });
@@ -164,7 +182,9 @@ fn simple(t: &[Tok], out: &mut Vec<Simple>, pseudo: &mut Pseudo) -> Option<usize
                             let (a, b) = parse_nth(a)?;
                             Simple::Nth { a, b, last: n.contains("last"), of_type: n.contains("type") }
                         }
-                        "lang" | "dir" | "host" | "host-context" | "state" => Simple::Never,
+                        "host" => Simple::Host(Some(parse_list(a)?)),
+                        "host-context" => Simple::HostContext(parse_list(a)?),
+                        "lang" | "dir" | "state" => Simple::Never,
                         _ => return None,
                     });
                     Some(k + 1)
@@ -196,6 +216,9 @@ fn prev_element(doc: &Document, n: NodeId) -> Option<NodeId> {
 }
 
 impl Selector {
+    /// True if the subject is the shadow host itself.
+    pub fn targets_host(&self) -> bool { self.parts[0].0.iter().any(|s| matches!(s, Simple::Host(_) | Simple::HostContext(_))) }
+
     pub fn matches(&self, doc: &Document, n: NodeId, st: &MatchState) -> bool { self.match_from(0, doc, n, st) }
 
     fn match_from(&self, i: usize, doc: &Document, n: NodeId, st: &MatchState) -> bool {
@@ -205,6 +228,8 @@ impl Selector {
         let mut cur = n;
         loop {
             let next = match comb { Comb::Descendant | Comb::Child => doc.parent(cur), _ => prev_element(doc, cur) };
+            // The tree above a shadow root is visible only as `:host`.
+            if let Some(h) = next.and_then(|r| doc.hosts.get(&r)) { return st.host == Some(*h) && i + 2 == self.parts.len() && matches!(self.parts[i + 1].0.iter().find(|s| matches!(s, Simple::Host(_) | Simple::HostContext(_))), Some(_)) && self.match_from(i + 1, doc, *h, st); }
             let Some(x) = next else { return false };
             if self.match_from(i + 1, doc, x, st) { return true; }
             if matches!(comb, Comb::Child | Comb::Next) { return false; }
@@ -250,6 +275,8 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, st: &MatchState) -> boo
         Simple::Link => matches!(e.tag.as_str(), "a" | "area") && e.attr("href").is_some(),
         Simple::Hover => st.hover.is_some_and(|h| doc.is_ancestor(n, h)),
         Simple::Active => st.active.is_some_and(|h| doc.is_ancestor(n, h)),
+        Simple::FocusWithin => st.focus.is_some_and(|f| doc.is_ancestor(n, f)),
+        Simple::PopoverOpen => e.attr("popover").is_some() && e.popover_open,
         Simple::Focus => st.focus == Some(n),
         Simple::Checked => if e.tag == "option" { doc.closest(n, &["select"]).is_some_and(|s| doc.selected_option(s) == Some(n)) } else { doc.is_checked(n) },
         Simple::Disabled => is_control() && e.attr("disabled").is_some(),
@@ -257,6 +284,8 @@ fn matches_simple(s: &Simple, doc: &Document, n: NodeId, st: &MatchState) -> boo
         Simple::Required => e.attr("required").is_some(),
         Simple::Optional => is_control() && e.attr("required").is_none(),
         Simple::PlaceholderShown => e.attr("placeholder").is_some() && doc.control_value(n).is_empty(),
+        Simple::Host(l) => st.host == Some(n) && l.as_ref().is_none_or(|l| l.iter().any(|s| s.matches(doc, n, st))),
+        Simple::HostContext(l) => { let mut c = st.host.filter(|h| *h == n); while let Some(x) = c { if l.iter().any(|s| s.matches(doc, x, st)) { return true; } c = doc.composed_parent(x); } false }
         Simple::Is(l) => l.iter().any(|s| s.matches(doc, n, st)),
         Simple::Not(l) => !l.iter().any(|s| s.matches(doc, n, st)),
         Simple::Has(l) => l.iter().any(|(c, s)| match c {

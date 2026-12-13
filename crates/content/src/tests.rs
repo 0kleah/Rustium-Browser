@@ -27,6 +27,15 @@ fn site() -> String {
                 "/d.js" => ("text/javascript", "order+='d'; addEventListener('load', () => order+='L'); document.addEventListener('DOMContentLoaded', () => order+='D')".into()),
                 "/two" => ("text/html", "<!DOCTYPE html><title>Two</title><div style='height:3000px'></div><p id=x>here</p><div style='height:3000px'></div>".into()),
                 "/api" => ("application/json", "{\"n\":42}".into()),
+                "/mod" => ("text/html", "<!DOCTYPE html><title>Mod</title><script type=importmap>{\"imports\":{\"lib\":\"/m/lib.js\"}}</script><script>o='1'</script><script type=module src=/m/a.js></script>\
+                    <script type=module>import {x} from 'lib'; o += 'i' + x; import('/m/late.js').then(m => o += m.default)</script><script nomodule>o += 'NO'</script><script>o += '2'</script><script type=module src=/m/broken.js onerror=\"o += 'E'\"></script><script type=module src=/m/text></script>".into()),
+                "/m/a.js" => ("text/javascript", "import {x} from './lib.js'; import './cycle.js'; o += 'a' + x; export const a = 1".into()),
+                "/m/lib.js" => ("text/javascript", "export const x = 5; o += 'L'".into()),
+                "/m/cycle.js" => ("text/javascript", "import {a} from './a.js'; export const f = () => a".into()),
+                "/m/late.js" => ("application/javascript", "import 'lib'; export default 'Z'".into()),
+                "/m/broken.js" => ("text/javascript", "import './nope.js'; o += 'never'".into()),
+                "/m/nope.js" => ("text/html", "<p>not a script".into()),
+                "/m/text" => ("text/plain", "o += 'wrong type'".into()),
                 "/echo" => ("text/html", format!("<title>Echo</title><pre id=r>{body}</pre>")),
                 "/get" => ("text/html", format!("<title>Get</title><pre id=r>{path}</pre>")),
                 _ => ("text/html", "<title>?</title>".into()),
@@ -69,6 +78,14 @@ fn click(t: &mut Tab, sel: &str) {
     with_tab(|t, _| {
         assert_eq!((t.title().as_str(), t.eval("order").as_str()), ("Home", "abcdDL"));
         assert_eq!(t.eval("document.getElementById('l').offsetHeight"), "40");
+    });
+}
+#[test] fn modules_load_their_graph_and_run_in_order() {
+    with_tab(|t, base| {
+        t.open(Url::parse(&format!("{base}/mod")).unwrap());
+        settle(t);
+        for _ in 0..500 { t.update(); if t.eval("o").contains('Z') { break; } std::thread::sleep(Duration::from_millis(2)); }
+        assert_eq!(t.eval("o"), "12La5i5EZ", "{:?}", t.take_events());
     });
 }
 #[test] fn links_fragments_and_history() {

@@ -1,11 +1,12 @@
 //! A loaded page: its DOM, stylesheets and images, and the cached results of styling and layout.
 use crate::css::selector::MatchState;
-use crate::css::{media_matches, parse_sheet, token::tokenize, Media, Sheet};
+use crate::css::{media_matches, parse_sheet, token::tokenize, FontFace, Media, Sheet};
 use crate::dom::{Document, NodeId, ROOT};
 use crate::html::{parse_document, parse_fragment};
 use crate::layout::{build, layout_root, BuildInput, LBox};
 use crate::paint::{paint, DisplayList, PaintInput};
 use crate::style::{BgImage, ComputedStyle, Cursor, Engine, Styled};
+use gfx::font::{self, WebFont};
 use gfx::image::{decode_svg, Bitmap};
 use gfx::Rect;
 use std::cell::RefCell;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Resource { Style(String), Image(String) }
+pub enum Resource { Style(String), Image(String), Font(String) }
 
 type SvgCache = RefCell<HashMap<NodeId, (String, Option<Arc<Bitmap>>)>>;
 
@@ -41,16 +42,30 @@ pub struct Frame {
     /// Bumped when a stylesheet or image arrives or an element scrolls.
     resources: usize,
     css_count: usize,
+    /// Constructed stylesheets adopted by the document or a shadow root, as CSS text.
+    adopted: HashMap<NodeId, Vec<String>>,
+    shadow_engines: HashMap<Vec<*const Sheet>, Rc<Engine>>,
+    /// Identifies this page's web fonts in the font system.
+    font_scope: u32,
+    faces: Vec<FontFace>,
+    font_data: HashMap<String, Option<Arc<Vec<u8>>>>,
+    installed: HashSet<usize>,
     styled: Option<(u64, (f32, f32), [Option<NodeId>; 3], usize)>,
     /// How long the last full update took.
     pub cost: Duration,
 }
 
+static NEXT_SCOPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+impl Drop for Frame { fn drop(&mut self) { font::drop_scope(self.font_scope); } }
+
+fn web_font(f: &FontFace) -> WebFont { WebFont { family: f.family.clone(), weight: f.weight, italic: f.italic, ranges: f.ranges.clone() } }
+
 impl Frame {
     pub fn new(html: &str, url: Url, viewport: (f32, f32)) -> Self {
         Frame {
             doc: parse_document(html), url, viewport, state: MatchState::default(), caret: 0, list: DisplayList::default(), page_size: viewport, styles: HashMap::new(), root: None,
-            css: HashMap::new(), images: HashMap::new(), requested: HashSet::new(), inline_css: HashMap::new(), svg: Default::default(), engine: None, done: None, resources: 0, css_count: 0, styled: None, cost: Duration::ZERO,
+            css: HashMap::new(), images: HashMap::new(), requested: HashSet::new(), inline_css: HashMap::new(), svg: Default::default(), engine: None, done: None, resources: 0, css_count: 0, adopted: HashMap::new(), shadow_engines: HashMap::new(), font_scope: NEXT_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed), faces: vec![], font_data: HashMap::new(), installed: HashSet::new(), styled: None, cost: Duration::ZERO,
         }
     }
 
@@ -67,7 +82,7 @@ impl Frame {
     /// Stylesheet links that apply, in document order: (node, URL).
     fn sheet_links(&self, base: &Url) -> Vec<(NodeId, String)> {
         let media = self.media();
-        self.doc.descendants(ROOT).into_iter().filter(|n| self.doc.tag(*n) == "link").filter_map(|n| {
+        self.doc.composed_descendants(ROOT).into_iter().filter(|n| self.doc.tag(*n) == "link").filter_map(|n| {
             let rel = self.doc.attr(n, "rel")?.to_ascii_lowercase();
             let mut rels = rel.split_ascii_whitespace();
             if !rels.clone().any(|r| r == "stylesheet") || rels.any(|r| r == "alternate") || self.doc.attr(n, "disabled").is_some() { return None; }
@@ -78,12 +93,10 @@ impl Frame {
     fn media(&self) -> Media { Media { width: self.viewport.0, height: self.viewport.1, dark: false } }
 
     /// All active sheets in cascade order, with imports before their importer.
-    fn active_sheets(&mut self) -> Vec<Rc<Sheet>> {
-        let base = self.base_url();
-        let links: HashMap<NodeId, String> = self.sheet_links(&base).into_iter().collect();
+    fn active_sheets(&mut self, root: NodeId, links: &HashMap<NodeId, String>, base: &Url) -> Vec<Rc<Sheet>> {
         let media = self.media();
         let mut out = vec![];
-        for n in self.doc.descendants(ROOT) {
+        for n in self.doc.descendants(root) {
             if let Some(u) = links.get(&n) { self.add_sheet(u, &mut out, 0); }
             if self.doc.tag(n) == "style" {
                 if let Some(m) = self.doc.attr(n, "media") { if !m.trim().is_empty() && !media_matches(&tokenize(m), &media) { continue; } }
@@ -92,6 +105,9 @@ impl Frame {
                 for i in &s.imports { if let Ok(u) = base.join(i) { self.add_sheet(u.as_str(), &mut out, 1); } }
                 out.push(s);
             }
+        }
+        for t in self.adopted.get(&root).into_iter().flatten() {
+            out.push(match self.inline_css.get(t) { Some(s) => s.clone(), None => self.inline_css.entry(t.clone()).or_insert(Rc::new(parse_sheet(t))).clone() });
         }
         out
     }
@@ -108,7 +124,7 @@ impl Frame {
         let mut want: Vec<Resource> = self.sheet_links(&base).into_iter().map(|l| Resource::Style(l.1)).collect();
         for s in self.inline_css.values() { want.extend(s.imports.iter().filter_map(|i| base.join(i).ok()).map(|u| Resource::Style(u.into()))); }
         for (u, s) in &self.css { if let (Some(s), Ok(b)) = (s, Url::parse(u)) { want.extend(s.imports.iter().filter_map(|i| b.join(i).ok()).map(|u| Resource::Style(u.into()))); } }
-        for n in self.doc.descendants(ROOT) {
+        for n in self.doc.composed_descendants(ROOT) {
             if let Some(u) = self.image_url(n, &base) { want.push(Resource::Image(u)); }
         }
         for s in self.styles.values() {
@@ -116,7 +132,47 @@ impl Frame {
                 for b in st.bg.iter().chain(&st.mask) { if let Some(BgImage::Url(u)) = &b.image { if let Ok(u) = base.join(u) { want.push(Resource::Image(u.into())); } } }
             }
         }
+        want.extend(self.needed_fonts(&base));
         want.into_iter().filter(|r| self.requested.insert(r.clone())).collect()
+    }
+
+    fn install_fonts(&mut self) {
+        for (i, f) in self.faces.iter().enumerate() {
+            let Some(Some(d)) = self.font_data.get(&f.url) else { continue };
+            if self.installed.insert(i) { font::add_web_font(self.font_scope, web_font(f), d.clone()); }
+        }
+    }
+
+    /// Addresses of declared fonts that the page's styles and characters actually call for.
+    fn needed_fonts(&self, base: &Url) -> Vec<Resource> {
+        if self.faces.iter().all(|f| self.font_data.contains_key(&f.url)) { return vec![]; }
+        let mut seen = HashSet::new();
+        let mut want: HashSet<usize> = HashSet::new();
+        let declared: Vec<WebFont> = self.faces.iter().map(web_font).collect();
+        for s in self.styles.values() {
+            for i in [Some(&s.own), s.before.as_ref(), s.after.as_ref()].into_iter().flatten().map(|s| &s.i) {
+                if !seen.insert((Rc::as_ptr(&i.families), i.weight, i.italic)) { continue; }
+                for fam in i.families.iter() {
+                    let Some(best) = font::best_match(declared.iter().filter(|d| d.family.eq_ignore_ascii_case(fam)), i.weight, i.italic) else { continue };
+                    want.extend(declared.iter().enumerate().filter(|(_, d)| d.family.eq_ignore_ascii_case(fam) && d.weight == best.weight && d.italic == best.italic).map(|(i, _)| i));
+                }
+            }
+        }
+        want.retain(|i| !self.font_data.contains_key(&self.faces[*i].url));
+        if want.is_empty() { return vec![]; }
+        let mut chars: HashSet<char> = HashSet::new();
+        for n in &self.doc.nodes { if let crate::dom::NodeData::Text(t) = &n.data { chars.extend(t.chars()); } }
+        for s in self.styles.values() { for p in [&s.before, &s.after].into_iter().flatten() { chars.extend(p.content.iter().flat_map(|c| c.chars())); } }
+        want.into_iter().filter(|i| { let r = &self.faces[*i].ranges; r.is_empty() || chars.iter().any(|c| font::in_ranges(r, *c)) })
+            .filter_map(|i| base.join(&self.faces[i].url).ok()).map(|u| Resource::Font(u.into())).collect()
+    }
+    pub fn add_font(&mut self, url: &str, data: Option<Arc<Vec<u8>>>) {
+        let base = self.base_url();
+        // Faces in <style> blocks keep addresses as written, so store the data under that spelling.
+        let keys: Vec<String> = self.faces.iter().filter(|f| base.join(&f.url).is_ok_and(|u| u.as_str() == url)).map(|f| f.url.clone()).collect();
+        for k in keys { self.font_data.insert(k, data.clone()); }
+        self.resources += 1;
+        self.css_count += 1;
     }
 
     fn image_url(&self, n: NodeId, base: &Url) -> Option<String> {
@@ -136,6 +192,9 @@ impl Frame {
     pub fn add_image(&mut self, url: &str, image: Option<Arc<Bitmap>>) { self.images.insert(url.to_string(), image); self.resources += 1; }
     pub fn image_for(&self, n: NodeId) -> Option<Arc<Bitmap>> { self.images.get(&self.image_url(n, &self.base_url())?)?.clone() }
 
+    /// Sets the constructed stylesheets of the document or a shadow root.
+    pub fn adopt_sheets(&mut self, root: NodeId, css: Vec<String>) { self.adopted.insert(root, css); self.css_count += 1; self.resources += 1; }
+
     /// Forces a repaint, e.g. after an element scrolled.
     pub fn invalidate(&mut self) { self.resources += 1; }
 
@@ -143,11 +202,30 @@ impl Frame {
     pub fn update_styles(&mut self) {
         let key = (self.doc.version, self.viewport, [self.state.hover, self.state.focus, self.state.active], self.css_count);
         if self.styled.as_ref() == Some(&key) { return; }
-        let sheets = self.active_sheets();
+        let base = self.base_url();
+        let links: HashMap<NodeId, String> = self.sheet_links(&base).into_iter().collect();
+        let sheets = self.active_sheets(ROOT, &links, &base);
         let ids: Vec<*const Sheet> = sheets.iter().map(Rc::as_ptr).collect();
         let media = self.media();
-        if !self.engine.as_ref().is_some_and(|(_, i, m)| *i == ids && *m == media) { self.engine = Some((Engine::new(&sheets, media), ids, media)); }
-        self.styles = self.engine.as_ref().unwrap().0.style_tree(&self.doc, &self.state);
+        if !self.engine.as_ref().is_some_and(|(_, i, m)| *i == ids && *m == media) { 
+            self.engine = Some((Engine::new(&sheets, media), ids, media));
+            let faces: Vec<FontFace> = sheets.iter().flat_map(|s| s.fonts.iter().cloned()).collect();
+            if faces != self.faces { self.faces = faces; self.installed.clear(); font::drop_scope(self.font_scope); }
+        }
+        self.install_fonts();
+        // Components of the same kind share their sheets, so they can share an engine too.
+        let mut shadows = HashMap::new();
+        let old = std::mem::take(&mut self.shadow_engines);
+        let mut roots: Vec<NodeId> = self.doc.hosts.iter().filter(|(_, h)| self.doc.is_connected(**h)).map(|(r, _)| *r).collect();
+        roots.sort_unstable();
+        for r in roots {
+            let sheets = self.active_sheets(r, &links, &base);
+            let ids: Vec<*const Sheet> = sheets.iter().map(Rc::as_ptr).collect();
+            let e = match self.shadow_engines.get(&ids).or_else(|| old.get(&ids)).filter(|e| e.media() == media) { Some(e) => e.clone(), None => Rc::new(Engine::new(&sheets, media)) };
+            self.shadow_engines.insert(ids, e.clone());
+            shadows.insert(r, e);
+        }
+        self.styles = self.engine.as_ref().unwrap().0.style_tree(&self.doc, &self.state, self.font_scope, &shadows);
         self.styled = Some(key);
     }
 
@@ -267,6 +345,7 @@ fn absolutize(s: &mut Sheet, base: &Url) {
         }).collect()
     }
     fn has(t: &[Tok]) -> bool { t.iter().any(|t| match t { Tok::Url(_) => true, Tok::Func(_, a) => has(a), _ => false }) }
+    for f in &mut s.fonts { if let Ok(u) = base.join(&f.url) { f.url = u.into(); } }
     for r in &mut s.rules {
         if !r.decls.iter().any(|d| has(&d.value)) { continue; }
         let mut d = (*r.decls).clone();

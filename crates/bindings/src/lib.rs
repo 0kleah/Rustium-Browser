@@ -2,6 +2,9 @@
 //!
 //! `dom.js` implements the web-facing classes; it reaches the engine through one native function
 //! that takes an operation name and arguments.
+mod modules;
+pub use modules::{prepare, ImportMap, ModuleSource, Prepared};
+
 use blink::css::{self, selector, token};
 use blink::dom::{NodeData, NodeId, ROOT};
 use blink::frame::Frame;
@@ -22,6 +25,8 @@ pub enum Action {
     Reload,
     Open(Url),
     Fetch { id: f64, method: String, url: Url, headers: Vec<(String, String)>, body: Option<String> },
+    /// `import()` of `spec` by a script loaded from `base`.
+    Import { id: f64, base: String, spec: String },
     /// Default action of a script-triggered click.
     Activate(NodeId),
     Submit { form: NodeId, submitter: Option<NodeId> },
@@ -55,7 +60,7 @@ thread_local!(static HOST: RefCell<Option<Rc<Host>>> = const { RefCell::new(None
 
 pub struct FetchResult { pub status: u16, pub headers: Vec<(String, String)>, pub text: String, pub url: String, pub raw: Vec<u8> }
 
-pub struct Runtime { cx: Context, rt: JsObject, host: Rc<Host> }
+pub struct Runtime { cx: Context, rt: JsObject, host: Rc<Host>, loader: Rc<modules::Loader> }
 
 /// Stops runaway `while(true)` loops so a page cannot hang the browser.
 const LOOP_LIMIT: u64 = 30_000_000;
@@ -64,7 +69,8 @@ impl Runtime {
     pub fn new(frame: Rc<RefCell<Frame>>, services: Rc<dyn Services>) -> Result<Self, String> {
         let host = Rc::new(Host { frame, services, actions: Default::default(), start: Instant::now(), scroll: Cell::new(0.0), script: Cell::new(None) });
         // The default loader reads modules from disk, which would let any page run local files through import().
-        let mut cx = Context::builder().module_loader(Rc::new(boa_engine::module::IdleModuleLoader)).build().map_err(|e| e.to_string())?;
+        let loader = Rc::new(modules::Loader::default());
+        let mut cx = Context::builder().module_loader(loader.clone()).build().map_err(|e| e.to_string())?;
         cx.runtime_limits_mut().set_loop_iteration_limit(LOOP_LIMIT);
         cx.runtime_limits_mut().set_recursion_limit(6000);
         // Scripts must hit the recursion limit first: the engine does not recover from a full value stack.
@@ -81,7 +87,7 @@ impl Runtime {
         };
         let rt = boot();
         let rt = rt.map_err(|e| format!("DOM library failed to start: {e}"))?;
-        Ok(Runtime { cx, rt, host })
+        Ok(Runtime { cx, rt, host, loader })
     }
 
     fn enter(&self) { HOST.set(Some(self.host.clone())); }
@@ -105,6 +111,18 @@ impl Runtime {
         self.host.script.set(None);
         self.rt_call("script", &[(-1.0).into()]);
     }
+    pub fn set_import_map(&self, m: ImportMap) { *self.loader.map.borrow_mut() = m; }
+    pub fn import_map(&self) -> ImportMap { self.loader.map.borrow().clone() }
+    /// Makes a fetched module available to the engine.
+    pub fn add_module(&self, url: &str, src: ModuleSource) { self.loader.add(url, src); }
+    /// Runs a module whose whole graph has been added.
+    pub fn run_module(&mut self, url: &str) { self.rt_call("module", &[js_string!(url).into()]); }
+    /// Completes an `import()` once its graph has been added, or rejects it.
+    pub fn finish_import(&mut self, id: f64, r: Result<&str, &str>) {
+        let (url, err) = match r { Ok(u) => (js_string!(u).into(), JsValue::null()), Err(e) => (JsValue::null(), js_string!(e).into()) };
+        self.rt_call("imported", &[id.into(), url, err]);
+    }
+
     /// Evaluates an expression and returns it as text; used by tests and headless mode.
     pub fn eval_to_string(&mut self, src: &str) -> String {
         self.enter();
@@ -225,7 +243,7 @@ fn computed(f: &Frame, n: NodeId, p: &str) -> String {
         "color" => color(st.i.color),
         "background-color" => color(st.bg_color),
         "font-size" => px(st.i.font_size),
-        "font-weight" => if st.i.bold { "700" } else { "400" }.into(),
+        "font-weight" => st.i.weight.to_string(),
         "font-style" => if st.i.italic { "italic" } else { "normal" }.into(),
         "font-family" => st.i.families.join(", "),
         "line-height" => px(st.line_height()),
@@ -280,6 +298,21 @@ fn call(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
             let n = node(1)?;
             opt(f.doc.parent(n).and_then(|p| { let c = f.doc.children(p); let i = c.iter().position(|x| *x == n)?; c.get(i.checked_add_signed(num(2) as isize)?).copied() }))
         }
+        "popover" => { let n = node(1)?; f.borrow_mut().doc.set_popover(n, flag(2)).into() }
+        "popoverOpen" => f.borrow().doc.el(node(1)?).is_some_and(|e| e.popover_open).into(),
+        "attachShadow" => { let n = node(1)?; (f.borrow_mut().doc.attach_shadow(n) as f64).into() }
+        "shadow" => opt(f.borrow().doc.el(node(1)?).and_then(|e| e.shadow)),
+        "host" => opt(f.borrow().doc.hosts.get(&node(1)?).copied()),
+        "assigned" => { let v = f.borrow().doc.assigned(node(1)?); nodes(v, cx) }
+        "slotOf" => opt(blink::style::slot_of(&f.borrow().doc, node(1)?)),
+        "adopt" => {
+            let l = JsArray::from_object(arg(2).to_object(cx)?)?;
+            let mut css = vec![];
+            for i in 0..l.length(cx)? { css.push(l.get(i, cx)?.to_string(cx)?.to_std_string_lossy()); }
+            f.borrow_mut().adopt_sheets(node(1)?, css);
+            JsValue::undefined()
+        }
+        "composed" => { let t = txt(2, cx)?; let v: Vec<NodeId> = { let f = f.borrow(); f.doc.composed_descendants(node(1)?).into_iter().filter(|n| t == "*" || f.doc.tag(*n) == t).collect() }; nodes(v, cx) }
         "descendants" => { let c = f.borrow().doc.descendants(node(1)?); nodes(c, cx) }
         "connected" => f.borrow().doc.is_connected(node(1)?).into(),
         "before" => { let d = f.borrow().doc.descendants(ROOT); let (a, b) = (node(1)?, node(2)?); (d.iter().position(|n| *n == a) < d.iter().position(|n| *n == b)).into() }
@@ -394,6 +427,7 @@ fn call(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
             match Url::parse(&url) { Ok(url) => act(Action::Fetch { id, method, url, headers, body }), Err(_) => return Err(JsNativeError::typ().with_message("Failed to parse URL").into()) }
             JsValue::undefined()
         }
+        "import" => { act(Action::Import { id: num(1), base: txt(2, cx)?, spec: txt(3, cx)? }); JsValue::undefined() }
         "activate" => { act(Action::Activate(node(1)?)); JsValue::undefined() }
         "submit" => { let b = if num(2) < 0.0 { None } else { Some(node(2)?) }; act(Action::Submit { form: node(1)?, submitter: b }); JsValue::undefined() }
         "focus" => { act(Action::Focus(Some(node(1)?))); JsValue::undefined() }
@@ -506,13 +540,58 @@ mod tests {
             ("try { new HTMLElement() } catch (e) { e.name }", "TypeError"),
         ]);
     }
+    #[test] fn tree_walkers() {
+        check("<div id=a><p>1<b>2</b></p><!--c--><i>3</i></div><u>4</u>", &[
+            ("a = document.getElementById('a'); all = w => { const o = []; let n; while ((n = w.nextNode())) o.push(n.nodeName); return o.join(); }; all(document.createTreeWalker(a))", "P,#text,B,#text,#comment,I,#text"),
+            ("all(document.createTreeWalker(a, NodeFilter.SHOW_ELEMENT, n => n.localName === 'p' ? NodeFilter.FILTER_REJECT : 1))", "I"),
+            ("all(document.createTreeWalker(a, 1, {acceptNode: n => n.localName === 'p' ? 3 : 1}))", "B,I"),
+            ("w = document.createTreeWalker(document, 129); f = document.createElement('template'); f.innerHTML = '<s></s><!--x-->'; w.currentNode = f.content; all(w)", "S,#comment"),
+            ("w = document.createTreeWalker(a, 1); w.currentNode = a.querySelector('i'); [w.previousNode(), w.previousNode(), w.parentNode(), w.lastChild()].map(n => n && n.nodeName).join()", "B,P,DIV,I"),
+        ]);
+    }
+    #[test] fn shadow_dom() {
+        check("<x-c id=h><b id=l>light</b></x-c>", &[
+            ("log = []; class XC extends HTMLElement { constructor() { super(); const r = this.attachShadow({mode: 'open'}); r.innerHTML = '<p id=in><slot></slot></p><x-d></x-d>'; } } class XD extends HTMLElement { connectedCallback() { log.push('d') } } customElements.define('x-d', XD); customElements.define('x-c', XC); h = document.getElementById('h'); log.join()", "d"),
+            ("h.shadowRoot instanceof ShadowRoot && h.shadowRoot.host === h && h.shadowRoot.mode", "open"),
+            ("document.querySelector('p') + h.shadowRoot.querySelector('p').id + h.childNodes.length", "nullin1"),
+            ("l = document.getElementById('l'); l.assignedSlot.assignedNodes()[0] === l", "true"),
+            ("s = new CSSStyleSheet(); s.replaceSync('p{height:33px}'); h.shadowRoot.adoptedStyleSheets = [s]; p = h.shadowRoot.getElementById('in'); p.offsetHeight", "33"),
+            ("s.replaceSync('p{height:44px}'); p.offsetHeight", "44"),
+            ("log = []; document.addEventListener('e', e => log.push(e.target.id)); h.shadowRoot.addEventListener('e', e => log.push(e.target.id)); p.dispatchEvent(new Event('e', {bubbles: true, composed: true})); p.dispatchEvent(new Event('e', {bubbles: true})); log.join()", "in,h,in"),
+            ("log = []; h.shadowRoot.querySelector('p').addEventListener('f', () => log.push('p')); l.dispatchEvent(new Event('f', {bubbles: true})); log.join()", "p"),
+            ("p.isConnected + ' ' + (p.getRootNode() === h.shadowRoot) + ' ' + (p.getRootNode({composed: true}) === document)", "true true true"),
+            ("c = h.cloneNode(true); c.shadowRoot !== h.shadowRoot && h.remove() === undefined && p.isConnected", "false"),
+        ]);
+    }
+    #[test] fn modules() {
+        std::thread::Builder::new().stack_size(256 << 20).spawn(|| {
+            let mut r = page("<p>");
+            let add = |r: &Runtime, u: &str, s: &str| r.add_module(u, ModuleSource::Script(prepare(s, u, true).code));
+            add(&r, "https://example.com/a.js", "import { n, bump } from './lib/b.js'; import data from './d.json' with { type: 'json' }; bump(); globalThis.got = n + data.k; globalThis.meta = import.meta.url; export default 7");
+            add(&r, "https://example.com/lib/b.js", "export let n = 1; export const bump = () => { n++ }; globalThis.runs = (globalThis.runs || 0) + 1");
+            r.add_module("https://example.com/d.json", ModuleSource::Json("{\"k\":40}".into()));
+            r.run_module("https://example.com/a.js");
+            assert_eq!(r.eval_to_string("got + meta"), "42https://example.com/a.js", "{:?}", r.take_actions());
+            let code = prepare("import('/a.js').then(m => { def = m.default }); import('bare').catch(e => { bad = e.name })", "https://example.com/x", false).code;
+            r.eval(&code, None);
+            let a = r.take_actions();
+            let [Action::Import { id, base, spec }, Action::Import { id: id2, .. }] = a.as_slice() else { panic!("{a:?}") };
+            assert_eq!((base.as_str(), spec.as_str()), ("https://example.com/x", "/a.js"));
+            r.finish_import(*id, Ok("https://example.com/a.js"));
+            r.finish_import(*id2, Err("no such module"));
+            assert_eq!(r.eval_to_string("[def, bad, runs].join()"), "7,TypeError,1");
+            r.run_module("https://example.com/missing.js");
+            assert!(matches!(&r.take_actions()[..], [Action::Log(_, m)] if m.contains("missing.js")));
+        }).unwrap().join().unwrap();
+    }
     #[test] fn timers_promises_and_observers() {
         std::thread::Builder::new().stack_size(256 << 20).spawn(|| {
             let mut r = page("<p>");
-            r.eval("out = []; setTimeout(() => out.push('t'), 0); Promise.resolve().then(() => out.push('p')); out.push('s'); new MutationObserver(m => out.push(m[0].type)).observe(document.body, {childList: true}); document.body.append('x')", None);
+            r.eval("out = []; setTimeout(() => out.push('t'), 0); Promise.resolve().then(() => out.push('p')); out.push('s'); new MutationObserver(m => out.push(m[0].type)).observe(document.body, {childList: true}); mc = new MessageChannel(); mc.port1.onmessage = e => { ported = e.data.v }; mc.port2.postMessage({v: 3}); document.body.append('x')", None);
             std::thread::sleep(std::time::Duration::from_millis(5));
             r.tick();
             assert_eq!(r.eval_to_string("out.join()"), "s,p,childList,t");
+            assert_eq!(r.eval_to_string("ported"), "3");
             let file = std::env::temp_dir().join("rustium-import-test.js");
             std::fs::write(&file, "globalThis.leaked = 1").unwrap();
             r.eval(&format!("import({:?}).catch(() => {{ importBlocked = 1 }})", file.to_string_lossy()), None);

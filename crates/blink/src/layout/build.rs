@@ -73,7 +73,7 @@ impl BuildInput<'_> {
         if let Some(p) = &s.before { self.pseudo(n, p, out); }
         // Loose text in a closed <details> cannot be hidden by a CSS rule.
         let closed = self.doc.tag(n) == "details" && self.doc.attr(n, "open").is_none();
-        for c in self.doc.children(n) { if !closed || self.doc.el(*c).is_some() { self.node(*c, st, out); } }
+        for c in self.doc.flat_children(n).iter() { if !closed || self.doc.el(*c).is_some() { self.node(*c, st, out); } }
         if let Some(p) = &s.after { self.pseudo(n, p, out); }
     }
 
@@ -147,17 +147,17 @@ impl BuildInput<'_> {
         let mut t = LBox::new(Some(n), st.clone(), Kind::Table { cols: vec![] });
         let mut st2 = (**st).clone();
         if st.i.text_align == TextAlign::BlockCenter { st2.i.text_align = TextAlign::Start; t.style = Rc::new(st2); }
-        for c in self.doc.children(n) { if let Some(s) = self.style(*c) { self.table_part(*c, s, &mut t); } }
+        for c in self.doc.flat_children(n).iter() { if let Some(s) = self.style(*c) { self.table_part(*c, s, &mut t); } }
         t
     }
 
     fn table_part(&self, n: NodeId, st: &Rc<ComputedStyle>, t: &mut LBox) {
         match st.display {
             Display::None => {}
-            Display::RowGroup | Display::Contents => for c in self.doc.children(n) { if let Some(s) = self.style(*c) { self.table_part(*c, s, t); } },
+            Display::RowGroup | Display::Contents => for c in self.doc.flat_children(n).iter() { if let Some(s) = self.style(*c) { self.table_part(*c, s, t); } },
             Display::Row => {
                 let mut row = LBox::new(Some(n), st.clone(), Kind::Row);
-                for c in self.doc.children(n) { if let Some(s) = self.style(*c) { if s.display != Display::None { row.children.push(self.cell(*c, s)); } } }
+                for c in self.doc.flat_children(n).iter() { if let Some(s) = self.style(*c) { if s.display != Display::None { row.children.push(self.cell(*c, s)); } } }
                 t.children.push(row);
             }
             Display::Column => {
