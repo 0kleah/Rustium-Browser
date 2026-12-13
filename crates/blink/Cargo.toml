@@ -1,0 +1,9 @@
+[package]
+name = "blink"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gfx = { version = "0.1.0", path = "../gfx" }
+url = "2.5.9"
