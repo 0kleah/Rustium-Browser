@@ -6,6 +6,32 @@ pub struct Bitmap { pub width: u32, pub height: u32, pub data: Vec<u8> }
 
 const MAX_DIM: u32 = 8192;
 
+/// Reads a picture's size without decoding it.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let d = ::image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    (d.0 > 0 && d.1 > 0 && d.0 <= MAX_DIM && d.1 <= MAX_DIM).then_some(d)
+}
+
+/// Scales a picture down by averaging the pixels that fall into each new one.
+pub fn shrink(b: &Bitmap, w: u32, h: u32) -> Arc<Bitmap> {
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    let span = |i: u32, n: u32, total: u32| { let a = (i as u64 * total as u64 / n as u64) as u32; let z = ((i as u64 + 1) * total as u64 / n as u64) as u32; (a, z.max(a + 1).min(total)) };
+    for y in 0..h {
+        let (y0, y1) = span(y, h, b.height);
+        for x in 0..w {
+            let (x0, x1) = span(x, w, b.width);
+            let mut s = [0u64; 4];
+            for yy in y0..y1 {
+                let row = (yy * b.width) as usize * 4;
+                for p in b.data[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact(4) { let a = p[3] as u64; s[0] += p[0] as u64 * a; s[1] += p[1] as u64 * a; s[2] += p[2] as u64 * a; s[3] += a; }
+            }
+            let a = s[3].max(1);
+            data.extend([((s[0] + a / 2) / a) as u8, ((s[1] + a / 2) / a) as u8, ((s[2] + a / 2) / a) as u8, (s[3] / ((y1 - y0) as u64 * (x1 - x0) as u64)) as u8]);
+        }
+    }
+    Arc::new(Bitmap { width: w, height: h, data })
+}
+
 pub fn decode(bytes: &[u8], mime: &str) -> Option<Arc<Bitmap>> {
     let head = &bytes[..bytes.len().min(1024)];
     let looks_svg = mime.contains("svg") || String::from_utf8_lossy(head).contains("<svg");

@@ -129,9 +129,7 @@ impl Tab {
                 match (kind, form) {
                     ("submit" | "image", Some(f)) => self.submit(f, Some(t), true),
                     ("reset", Some(form)) => {
-                        let mut f = self.frame.borrow_mut();
-                        f.doc.version += 1;
-                        for d in f.doc.descendants(form) { if let Some(e) = f.doc.el_mut(d) { e.value = None; e.checked = None; } }
+                        self.frame.borrow_mut().doc.reset_form(form);
                     }
                     _ => {}
                 }
@@ -300,7 +298,7 @@ impl Tab {
         {
             let mut f = self.frame.borrow_mut();
             f.caret = c;
-            if edited { f.doc.version += 1; f.doc.el_mut(n).unwrap().value = Some(v.into_iter().collect()); }
+            if edited { f.doc.set_value(n, Some(v.into_iter().collect())); }
         }
         if edited { self.fire(Some(n), "input", "{\"bubbles\":true}"); }
     }

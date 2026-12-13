@@ -31,7 +31,31 @@ pub struct Document {
     pub version: u64,
     /// Shadow roots and the elements they belong to.
     pub hosts: std::collections::HashMap<NodeId, NodeId>,
+    pub changes: Changes,
+    /// Bumped when a <style>, <link> or <base> may have changed.
+    pub sheets_version: u64,
 }
+
+/// A recorded edit, used to restyle and lay out only what it can affect.
+#[derive(Clone, Debug)]
+pub enum Change {
+    /// `old` is kept for `class` and `id` only.
+    Attr { node: NodeId, name: String, old: Option<String> },
+    /// Live state changed in a way that selectors on the named attributes can see.
+    State(NodeId, &'static [&'static str]),
+    Children(NodeId),
+    /// This node left its place in the tree; it may have been put back elsewhere.
+    Moved(NodeId),
+    /// The slots of this host's shadow tree changed, so its children may show up elsewhere or not at all.
+    Slots(NodeId),
+    /// Text inside this element changed.
+    Text(NodeId),
+}
+
+/// The edits since the last style update.
+#[derive(Default)]
+pub struct Changes { pub list: Vec<Change>, /// Too much changed to list, or nothing was tracked yet.
+    pub everything: bool }
 
 pub const ROOT: NodeId = 0;
 
@@ -41,7 +65,17 @@ impl Default for Document { fn default() -> Self { Self::new() } }
 
 impl Document {
     pub fn new() -> Self {
-        Document { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], quirks: false, version: 0, hosts: Default::default() }
+        Document { nodes: vec![Node { parent: None, children: vec![], data: NodeData::Document }], quirks: false, version: 0, hosts: Default::default(), changes: Changes { list: vec![], everything: true }, sheets_version: 0 }
+    }
+    /// Notes a change below `id` that may involve stylesheets.
+    fn touch_sheets(&mut self, id: NodeId) {
+        if !self.hosts.is_empty() && !self.changes.everything {
+            if let Some(h) = self.shadow_root_of(id).map(|r| self.hosts[&r]) {
+                if self.tag(id) == "slot" || self.descendants(id).into_iter().any(|n| self.tag(n) == "slot") { self.touch(h, || Change::Slots(h)); }
+            }
+        }
+        let hit = |d: &Self, n: NodeId| matches!(d.tag(n), "style" | "link" | "base");
+        if self.changes.everything || hit(self, id) || self.composed_descendants(id).into_iter().any(|n| hit(self, n)) { self.sheets_version += 1; }
     }
     pub fn create(&mut self, data: NodeData) -> NodeId {
         self.nodes.push(Node { parent: None, children: vec![], data });
@@ -58,11 +92,34 @@ impl Document {
     pub fn children(&self, id: NodeId) -> &[NodeId] { &self.nodes[id].children }
 
     /// Records a change that can affect rendering; edits to detached nodes cannot.
-    fn touch(&mut self, id: NodeId) { if self.is_connected(id) { self.version += 1; } }
+    fn touch(&mut self, id: NodeId, change: impl FnOnce() -> Change) {
+        if self.changes.everything { self.version += 1; return; }
+        if !self.is_connected(id) { return; }
+        self.version += 1;
+        let c = change();
+        let repeat = match (self.changes.list.last(), &c) { (Some(Change::Children(a)), Change::Children(b)) | (Some(Change::Text(a)), Change::Text(b)) => a == b, _ => false };
+        if !repeat { self.changes.list.push(c); }
+        if self.changes.list.len() > 50_000 { self.changes = Changes { list: vec![], everything: true }; }
+    }
+    /// Reports a change to a control's live state.
+    pub fn touch_state(&mut self, id: NodeId, names: &'static [&'static str]) { self.touch(id, || Change::State(id, names)); }
+    pub fn set_value(&mut self, id: NodeId, value: Option<String>) {
+        if let Some(e) = self.el_mut(id) { if e.value == value { return; } e.value = value; }
+        self.touch_state(id, &["value"]);
+    }
+    /// Restores a form's controls to their initial state.
+    pub fn reset_form(&mut self, form: NodeId) {
+        for d in self.descendants(form) {
+            let Some(e) = self.el_mut(d) else { continue };
+            if e.value.take().is_some() | e.checked.take().is_some() { self.touch_state(d, &["value", "checked"]); }
+        }
+    }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         if self.attr(id, name) == Some(value) { return; }
-        self.touch(id);
+        let old = if matches!(name, "class" | "id") { self.attr(id, name).map(str::to_string) } else { None };
+        if matches!(self.tag(id), "style" | "link" | "base") { self.sheets_version += 1; }
+        self.touch(id, || Change::Attr { node: id, name: name.to_string(), old });
         if let Some(e) = self.el_mut(id) {
             match e.attrs.iter_mut().find(|(n, _)| n == name) {
                 Some(a) => a.1 = value.to_string(),
@@ -72,12 +129,14 @@ impl Document {
     }
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         if self.attr(id, name).is_none() { return; }
-        self.touch(id);
+        let old = if matches!(name, "class" | "id") { self.attr(id, name).map(str::to_string) } else { None };
+        if matches!(self.tag(id), "style" | "link" | "base") { self.sheets_version += 1; }
+        self.touch(id, || Change::Attr { node: id, name: name.to_string(), old });
         if let Some(e) = self.el_mut(id) { e.attrs.retain(|(n, _)| n != name); }
     }
 
     pub fn detach(&mut self, id: NodeId) {
-        self.touch(id);
+        if let Some(p) = self.nodes[id].parent { self.touch(id, || Change::Moved(id)); self.touch(id, || Change::Children(p)); self.touch_sheets(id); }
         if let Some(p) = self.nodes[id].parent.take() { self.nodes[p].children.retain(|c| *c != id); }
     }
     pub fn is_ancestor(&self, anc: NodeId, mut id: NodeId) -> bool {
@@ -92,7 +151,7 @@ impl Document {
     pub fn attach_shadow(&mut self, host: NodeId) -> NodeId {
         if let Some(r) = self.el(host).and_then(|e| e.shadow) { return r; }
         let r = self.create(NodeData::Fragment);
-        if let Some(e) = self.el_mut(host) { e.shadow = Some(r); self.hosts.insert(r, host); self.touch(host); }
+        if let Some(e) = self.el_mut(host) { e.shadow = Some(r); self.hosts.insert(r, host); self.touch(host, || Change::Children(host)); self.sheets_version += 1; }
         r
     }
     /// The shadow root that contains `id`, if any.
@@ -149,7 +208,9 @@ impl Document {
         let at = before.and_then(|b| kids.iter().position(|c| *c == b)).unwrap_or(kids.len());
         kids.insert(at, child);
         self.nodes[child].parent = Some(parent);
-        self.touch(parent);
+        self.touch(parent, || Change::Children(parent));
+        self.touch_sheets(child);
+        if self.tag(parent) == "style" { self.sheets_version += 1; }
         true
     }
     pub fn append(&mut self, parent: NodeId, child: NodeId) -> bool { self.insert(parent, child, None) }
@@ -184,7 +245,10 @@ impl Document {
         s
     }
     pub fn set_text(&mut self, id: NodeId, text: &str) {
-        self.touch(id);
+        let leaf = matches!(self.nodes[id].data, NodeData::Text(_) | NodeData::Comment(_));
+        let parent = self.nodes[id].parent.unwrap_or(id);
+        self.touch(id, || if leaf { Change::Text(parent) } else { Change::Children(id) });
+        if leaf { if self.tag(parent) == "style" { self.sheets_version += 1; } } else { self.touch_sheets(id); }
         if let NodeData::Text(t) | NodeData::Comment(t) = &mut self.nodes[id].data { *t = text.to_string(); return; }
         for c in std::mem::take(&mut self.nodes[id].children) { self.nodes[c].parent = None; }
         if !text.is_empty() {
@@ -227,13 +291,13 @@ impl Document {
     }
     pub fn is_checked(&self, id: NodeId) -> bool { self.el(id).is_some_and(|e| e.checked.unwrap_or(e.attr("checked").is_some())) }
     pub fn set_checked(&mut self, id: NodeId, on: bool) {
-        self.version += 1;
+        self.touch_state(id, &["checked"]);
         if on && self.attr(id, "type").is_some_and(|t| t.eq_ignore_ascii_case("radio")) {
             let name = self.attr(id, "name").map(str::to_string);
             let scope = self.closest(id, &["form"]).unwrap_or(ROOT);
             if name.is_some() {
                 for n in self.descendants(scope) {
-                    if n != id && self.attr(n, "type") == Some("radio") && self.attr(n, "name") == name.as_deref() { self.el_mut(n).unwrap().checked = Some(false); }
+                    if n != id && self.attr(n, "type") == Some("radio") && self.attr(n, "name") == name.as_deref() { self.el_mut(n).unwrap().checked = Some(false); self.touch_state(n, &["checked"]); }
                 }
             }
         }
@@ -242,12 +306,12 @@ impl Document {
     /// Shows or hides a `popover` element. Returns false if nothing changed.
     pub fn set_popover(&mut self, id: NodeId, open: bool) -> bool {
         if self.attr(id, "popover").is_none() || self.el(id).is_some_and(|e| e.popover_open == open) { return false; }
-        self.version += 1;
+        self.touch_state(id, &["popover"]);
         if let Some(e) = self.el_mut(id) { e.popover_open = open; }
         true
     }
     pub fn select_option(&mut self, select: NodeId, option: Option<NodeId>) {
-        self.version += 1;
+        self.touch_state(select, &["checked", "value"]);
         for o in self.options(select) { self.el_mut(o).unwrap().checked = Some(Some(o) == option); }
     }
 

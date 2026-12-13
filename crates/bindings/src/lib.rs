@@ -60,7 +60,8 @@ thread_local!(static HOST: RefCell<Option<Rc<Host>>> = const { RefCell::new(None
 
 pub struct FetchResult { pub status: u16, pub headers: Vec<(String, String)>, pub text: String, pub url: String, pub raw: Vec<u8> }
 
-pub struct Runtime { cx: Context, rt: JsObject, host: Rc<Host>, loader: Rc<modules::Loader> }
+pub struct Runtime { cx: Context, rt: JsObject, host: Rc<Host>, loader: Rc<modules::Loader>, /// Time spent running page code, for `--stats`. Includes layout that scripts force.
+    pub busy: std::time::Duration }
 
 /// Stops runaway `while(true)` loops so a page cannot hang the browser.
 const LOOP_LIMIT: u64 = 30_000_000;
@@ -87,7 +88,7 @@ impl Runtime {
         };
         let rt = boot();
         let rt = rt.map_err(|e| format!("DOM library failed to start: {e}"))?;
-        Ok(Runtime { cx, rt, host, loader })
+        Ok(Runtime { cx, rt, host, loader, busy: Default::default() })
     }
 
     fn enter(&self) { HOST.set(Some(self.host.clone())); }
@@ -95,19 +96,23 @@ impl Runtime {
     fn jobs(&mut self) { if let Err(e) = self.cx.run_jobs() { self.log(e); } }
 
     fn rt_call(&mut self, name: &str, args: &[JsValue]) -> JsValue {
+        let t0 = Instant::now();
         self.enter();
         let key = js_string!(name);
         let r = self.rt.get(key, &mut self.cx).and_then(|f| match f.as_callable() { Some(f) => f.call(&JsValue::undefined(), args, &mut self.cx), None => Ok(JsValue::undefined()) });
         let v = r.unwrap_or_else(|e| { self.log(e); JsValue::undefined() });
         self.jobs();
+        self.busy += t0.elapsed();
         v
     }
 
     pub fn eval(&mut self, src: &str, node: Option<NodeId>) {
         self.rt_call("script", &[node.map_or(-1.0, |n| n as f64).into()]);
         self.host.script.set(node);
+        let t0 = Instant::now();
         if let Err(e) = self.cx.eval(Source::from_bytes(src)) { self.log(e); }
         self.jobs();
+        self.busy += t0.elapsed();
         self.host.script.set(None);
         self.rt_call("script", &[(-1.0).into()]);
     }
@@ -229,7 +234,7 @@ fn inner_text(f: &Frame, n: NodeId, out: &mut String) {
 fn computed(f: &Frame, n: NodeId, p: &str) -> String {
     use blink::style::*;
     let Some(st) = f.styles.get(&n).map(|s| s.own.clone()) else { return if p == "display" { "none".into() } else { String::new() } };
-    if p.starts_with("--") { return st.i.vars.get(p).map(|v| token::to_css(v)).unwrap_or_default(); }
+    if p.starts_with("--") { return st.i.vars.get(p).map(|v| token::to_css(&v)).unwrap_or_default(); }
     let color = |c: gfx::Color| if c.a == 255 { format!("rgb({}, {}, {})", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, (c.a as f32 / 255.0 * 100.0).round() / 100.0) };
     let px = |v: f32| format!("{}px", (v * 1000.0).round() / 1000.0);
     let found = f.root.as_ref().and_then(|r| r.find(n, 0.0, 0.0)).map(|b| b.0);
@@ -282,9 +287,11 @@ fn call(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     if op == "computed" {
         // Sizes and spacing need layout; everything else only needs the cascade.
         let p = txt(2, cx)?;
-        if p == "width" || p == "height" || p.starts_with("margin") || p.starts_with("padding") { host.frame.borrow_mut().update(); } else { host.frame.borrow_mut().update_styles(); }
+        if p == "width" || p == "height" || p.starts_with("margin") || p.starts_with("padding") { host.frame.borrow_mut().update_layout(); } else { host.frame.borrow_mut().update_styles(); }
     }
-    if matches!(op.as_str(), "rect" | "scrollHeight" | "innerText" | "fromPoint" | "imageSize") { host.frame.borrow_mut().update(); }
+    if matches!(op.as_str(), "rect" | "scrollHeight") { host.frame.borrow_mut().update_layout(); }
+    if op == "innerText" { host.frame.borrow_mut().update_styles(); }
+    if op == "fromPoint" { host.frame.borrow_mut().update(); }
     let f = &host.frame;
 
     Ok(match op.as_str() {
@@ -352,13 +359,13 @@ fn call(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
             list.iter().any(|s| s.matches(&f.doc, n, &f.state)).into()
         }
         "value" => s(&f.borrow().doc.control_value(node(1)?)),
-        "setValue" => { let t = txt(2, cx)?; let n = node(1)?; let mut f = f.borrow_mut(); f.doc.version += 1; if f.state.focus == Some(n) { f.caret = t.chars().count(); } if let Some(e) = f.doc.el_mut(n) { e.value = Some(t); } JsValue::undefined() }
+        "setValue" => { let t = txt(2, cx)?; let n = node(1)?; let mut f = f.borrow_mut(); if f.state.focus == Some(n) { f.caret = t.chars().count(); } f.doc.set_value(n, Some(t)); JsValue::undefined() }
         "checked" => f.borrow().doc.is_checked(node(1)?).into(),
         "setChecked" => { f.borrow_mut().doc.set_checked(node(1)?, flag(2)); JsValue::undefined() }
         "selected" => { let f = f.borrow(); let n = node(1)?; let sel = f.doc.selected_option(n); f.doc.options(n).iter().position(|o| Some(*o) == sel).map_or(-1.0, |i| i as f64).into() }
         "select" => { let n = node(1)?; let mut f = f.borrow_mut(); let o = if num(2) < 0.0 { None } else { f.doc.options(n).get(num(2) as usize).copied() }; f.doc.select_option(n, o); JsValue::undefined() }
         "formData" => { let d = form_data(&f.borrow(), node(1)?, None); let v: Vec<JsValue> = d.iter().map(|(a, b)| strings(&[a, b], cx)).collect(); JsArray::from_iter(v, cx).into() }
-        "reset" => { let n = node(1)?; let mut f = f.borrow_mut(); f.doc.version += 1; for d in f.doc.descendants(n) { if let Some(e) = f.doc.el_mut(d) { e.value = None; e.checked = None; } } JsValue::undefined() }
+        "reset" => { let n = node(1)?; f.borrow_mut().doc.reset_form(n); JsValue::undefined() }
         "rect" => { let r = f.borrow().rect_of(node(1)?).unwrap_or_default(); numbers(&[r.x, r.y - host.scroll.get(), r.w, r.h], cx) }
         "scrollHeight" => { let f = f.borrow(); let n = node(1)?; if matches!(f.doc.tag(n), "html" | "body") { f.page_size.1 as f64 } else { f.root.as_ref().and_then(|r| r.find(n, 0.0, 0.0)).map_or(0.0, |b| b.0.content_h.max(b.0.h) as f64) }.into() }
         "scrollTop" => f.borrow().doc.el(node(1)?).map_or(0.0, |e| e.scroll_top as f64).into(),

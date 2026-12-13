@@ -10,9 +10,12 @@ pub use build::{build, BuildInput};
 use crate::css::values::Len;
 use crate::dom::NodeId;
 use crate::style::{Align, ComputedStyle, Display, Float, Overflow, Position, TextAlign};
+use gfx::picture::Picture;
 use gfx::Rect;
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Replaced { Image, Svg, Blank }
@@ -69,11 +72,27 @@ pub struct LBox {
     pub content_h: f32,
     margin_bottom: f32,
     root: bool,
+    pub image: Option<Arc<Picture>>,
+    /// Position given by normal flow, before relative offsets and the like are applied.
+    flow: (f32, f32),
+    placed: bool,
+    /// How far a table cell's contents were moved for `vertical-align`.
+    cell_shift: f32,
+    /// The space the contents are currently laid out for.
+    cache: Option<Box<Cache>>,
+    /// The result of an earlier measurement in a different space.
+    measured: Option<Box<Cache>>,
     sizes: Cell<Option<(f32, f32)>>,
 }
 
+/// The outcome of laying out a box in some space.
+#[derive(Clone, Copy, Debug)]
+struct Cache { space: Space, w: f32, h: f32, pad: [f32; 4], bor: [f32; 4], mar: [f32; 4], margin_bottom: f32, content_h: f32, /// No float from outside reached in, and none from inside leaks out.
+    isolated: bool, /// Laid out apart from any float context, so that it contains its own floats.
+    alone: bool }
+
 /// The space a box is laid out into.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct Space { cb_w: f32, cb_h: Option<f32>, fit: bool, force_w: Option<f32>, force_h: Option<f32> }
 
 #[derive(Default)]
@@ -115,7 +134,7 @@ impl LBox {
     pub fn new(node: Option<NodeId>, style: Rc<ComputedStyle>, kind: Kind) -> Self {
         LBox {
             node, style, kind, children: vec![], inline: None, frags: vec![], lines: vec![], marker: None, control: None, center_content: false, x: 0.0, y: 0.0, w: 0.0, h: 0.0,
-            pad: [0.0; 4], bor: [0.0; 4], mar: [0.0; 4], content_h: 0.0, margin_bottom: 0.0, root: false, sizes: Cell::new(None),
+            pad: [0.0; 4], bor: [0.0; 4], mar: [0.0; 4], content_h: 0.0, margin_bottom: 0.0, root: false, image: None, flow: (0.0, 0.0), placed: false, cell_shift: 0.0, cache: None, measured: None, sizes: Cell::new(None),
         }
     }
     fn anonymous(parent: &ComputedStyle, kind: Kind) -> Self {
@@ -132,6 +151,8 @@ impl LBox {
     pub fn inner_h(&self) -> f32 { (self.h - self.v_extra()).max(0.0) }
     pub fn is_scroller(&self) -> bool { self.style.overflow.1 == Overflow::Scroll && self.content_h > self.h - self.bor[0] - self.bor[2] + 1.0 }
     pub fn max_scroll(&self) -> f32 { if self.is_scroller() { (self.content_h - (self.h - self.bor[0] - self.bor[2])).max(0.0) } else { 0.0 } }
+    /// Vertical position before relative offsets and transforms.
+    fn flow_y(&self) -> f32 { if self.placed { self.flow.1 } else { self.y } }
     fn in_flow(&self) -> bool { !self.style.out_of_flow() && self.style.float == Float::None }
     fn outer_w(&self) -> f32 { self.w + self.mar[1] + self.mar[3] }
     fn outer_h(&self) -> f32 { self.h + self.mar[0] + self.mar[2] }
@@ -236,10 +257,49 @@ impl LBox {
         self.style.height.resolve_opt(cb_h).map(|v| if self.style.border_box { v.max(e) } else { v + e })
     }
 
+    fn restore(&mut self, c: Cache) {
+        (self.w, self.h, self.pad, self.bor, self.mar, self.margin_bottom, self.content_h) = (c.w, c.h, c.pad, c.bor, c.mar, c.margin_bottom, c.content_h);
+    }
+
+    /// Lays the box out, or reuses the previous result if nothing that matters changed.
+    pub(crate) fn layout(&mut self, sp: Space, fl: Option<(&mut Floats, f32, f32)>) {
+        let own = self.is_bfc();
+        let alone = fl.is_none();
+        let clear = fl.as_ref().is_none_or(|(f, _, oy)| f.items.iter().all(|x| x.0.bottom() <= *oy));
+        if let Some(c) = self.cache.as_deref().copied().filter(|c| c.space == sp && (own || (c.isolated && clear && c.alone == alone))) {
+            if self.cell_shift != 0.0 { let d = std::mem::take(&mut self.cell_shift); self.shift_content(-d); }
+            self.restore(c);
+            return;
+        }
+        self.cell_shift = 0.0;
+        let mut leaks = false;
+        match fl {
+            Some((f, x, y)) => { let n = f.items.len(); self.compute(sp, Some((&mut *f, x, y))); leaks = f.items.len() != n; }
+            None => self.compute(sp, None),
+        }
+        // Children have fresh positions now; offsets are applied to them again later.
+        for c in &mut self.children { c.placed = false; if c.kind == Kind::Row { for d in &mut c.children { d.placed = false; } } }
+        let c = Cache { space: sp, w: self.w, h: self.h, pad: self.pad, bor: self.bor, mar: self.mar, margin_bottom: self.margin_bottom, content_h: self.content_h, isolated: own || (clear && !leaks), alone };
+        match &mut self.cache { Some(b) => **b = c, None => self.cache = Some(Box::new(c)) }
+    }
+
+    /// Finds the box's size in `sp` without promising that its contents are in place.
+    /// The caller must follow up with `layout`.
+    pub(crate) fn measure(&mut self, sp: Space) {
+        let fits = |c: &Cache| c.space == sp && c.alone;
+        if !self.cache.as_deref().is_some_and(fits) {
+            if let Some(c) = self.measured.as_deref().copied().filter(fits) { self.restore(c); return; }
+            // Keep the previous result around: containers ask for the same few sizes again and again.
+            self.measured = self.cache.take();
+        }
+        self.layout(sp, None);
+    }
+
     /// Computes this box's size and lays out its contents. The caller sets `x` and `y`.
     /// `fl` carries the enclosing float context and this box's border-box origin inside it.
-    pub(crate) fn layout(&mut self, sp: Space, fl: Option<(&mut Floats, f32, f32)>) {
+    fn compute(&mut self, sp: Space, fl: Option<(&mut Floats, f32, f32)>) {
         self.resolve_edges(sp.cb_w);
+        self.margin_bottom = self.mar[2];
         let e = self.h_extra();
         let st = self.style.clone();
         let avail = (sp.cb_w - self.mar[1] - self.mar[3]).max(0.0);
@@ -304,7 +364,7 @@ impl LBox {
 
     fn shift_content(&mut self, d: f32) {
         if d == 0.0 { return; }
-        for c in &mut self.children { c.y += d; }
+        for c in &mut self.children { c.y += d; c.flow.1 += d; }
         for l in &mut self.lines { l.y += d; l.baseline += d; }
         for f in &mut self.frags { match f { Frag::Text { rect, baseline, .. } => { rect.y += d; *baseline += d; } Frag::Span { rect, .. } => rect.y += d } }
     }
@@ -359,7 +419,7 @@ impl LBox {
             let gap = if first && hoisted { 0.0 } else { collapse(prev, mt) };
             let mut top = y + gap;
             let cleared = fl.clear(oy + top, c.style.clear) - oy;
-            if cleared > top { top = cleared; }
+            if cleared > top + 0.01 { top = cleared; }
             let mut space = Space { cb_w: cw, cb_h: ch, ..Default::default() };
             let mut left = 0.0;
             let mut room = cw;
@@ -385,7 +445,7 @@ impl LBox {
             };
             c.x = cx + left + c.mar[3] + shift;
             c.y = cy + top;
-            if c.h == 0.0 && c.lines.is_empty() && c.kind == Kind::Flow && !c.is_bfc() && cleared <= y + gap {
+            if c.h == 0.0 && c.lines.is_empty() && c.kind == Kind::Flow && !c.is_bfc() && cleared <= y + gap + 0.01 {
                 // An empty block's own margins collapse together.
                 prev = collapse(if first && hoisted { 0.0 } else { collapse(prev, mt) }, c.margin_bottom);
                 if !(first && hoisted) { first = false; }
@@ -408,6 +468,7 @@ impl LBox {
         // The initial containing block is at least as tall as the viewport.
         let cb = if self.root && !self.style.is_positioned() { Rect { h: vp.h, w: vp.w, ..cb } } else { cb };
         for c in &mut self.children {
+            if c.placed { (c.x, c.y) = c.flow; } else { c.flow = (c.x, c.y); c.placed = true; }
             match c.style.position {
                 Position::Absolute => c.place_absolute(ax, ay, cb),
                 Position::Fixed => c.place_absolute(ax, ay, vp),
@@ -463,13 +524,27 @@ impl LBox {
         (r, b)
     }
 
+    /// Describes the first box that differs from the same box in another tree. For testing.
+    pub fn diff(&self, o: &LBox) -> Option<String> {
+        let me = || format!("{:?} {:?} float {:?} pos {:?} inline {} at ({}, {}) {}x{} / ({}, {}) {}x{} space {:?} / {:?}", self.node, self.kind, self.style.float, self.style.position, self.inline.is_some(), self.x, self.y, self.w, self.h, o.x, o.y, o.w, o.h, self.cache.as_ref().map(|c| c.space), o.cache.as_ref().map(|c| c.space));
+        if self.node != o.node || self.children.len() != o.children.len() { return Some(format!("{} children {} / {}", me(), self.children.len(), o.children.len())); }
+        if let Some(d) = self.children.iter().zip(&o.children).find_map(|(a, b)| a.diff(b)) {
+            let m = |b: &LBox| b.children.iter().map(|c| format!("{:?}:{}h{:.1}mb{:.1}mt{:.1}bfc{}", c.node, c.y, c.h, c.margin_bottom, c.mar[0], c.is_bfc())).collect::<Vec<_>>();
+            return Some(format!("{d}\n    in {}\n    in  {:?}\n    in  {:?}", me(), m(self), m(o)));
+        }
+        let far = |a: f32, b: f32| (a - b).abs() > 0.02;
+        (far(self.x, o.x) || far(self.y, o.y) || far(self.w, o.w) || far(self.h, o.h) || self.lines.len() != o.lines.len() || self.lines.iter().zip(&o.lines).any(|(a, b)| far(a.baseline, b.baseline) || far(a.h, b.h))).then(|| format!("{} shift {} / {} lines {:?} / {:?}", me(), self.cell_shift, o.cell_shift, self.lines, o.lines))
+    }
+
     /// Finds the box generated by `node` with its absolute position.
     pub fn find(&self, node: NodeId, ax: f32, ay: f32) -> Option<(&LBox, f32, f32)> {
         if self.node == Some(node) { return Some((self, ax, ay)); }
         self.children.iter().find_map(|c| c.find(node, ax + c.x, ay + c.y))
     }
     /// Bounding rectangle of `node`, including inline elements.
-    pub fn rect_of(&self, node: NodeId, ax: f32, ay: f32) -> Option<Rect> {
+    pub fn rect_of(&self, node: NodeId, ax: f32, ay: f32) -> Option<Rect> { self.rect_in(node, ax, ay, &|_| true) }
+    /// `rect_of` that only looks inside boxes accepted by `path`.
+    pub fn rect_in(&self, node: NodeId, ax: f32, ay: f32, path: &dyn Fn(NodeId) -> bool) -> Option<Rect> {
         if self.node == Some(node) { return Some(Rect::new(ax, ay, self.w, self.h)); }
         let mut out: Option<Rect> = None;
         for f in &self.frags {
@@ -480,8 +555,18 @@ impl LBox {
                 }
             }
         }
-        out.or_else(|| self.children.iter().find_map(|c| c.rect_of(node, ax + c.x, ay + c.y)))
+        out.or_else(|| self.children.iter().filter(|c| c.node.is_none_or(|n| n == node || path(n))).find_map(|c| c.rect_in(node, ax + c.x, ay + c.y, path)))
     }
+}
+
+/// Takes the boxes that can be used again out of an old tree: the topmost ones not in `dirty`.
+pub fn salvage(root: LBox, dirty: &HashSet<NodeId>) -> HashMap<NodeId, LBox> {
+    fn take(b: LBox, dirty: &HashSet<NodeId>, out: &mut HashMap<NodeId, LBox>) {
+        match b.node { Some(n) if !dirty.contains(&n) => { out.insert(n, b); } _ => for c in b.children { take(c, dirty, out); } }
+    }
+    let mut out = HashMap::new();
+    take(root, dirty, &mut out);
+    out
 }
 
 /// Lays out the whole tree and returns the scrollable page size.

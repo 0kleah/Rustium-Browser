@@ -7,12 +7,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "Usage: rustium [ADDRESS]
-       rustium [--screenshot FILE.png] [--dump-text] [--eval JS] [--console] [--size WxH] [--full] [--scale N] [--timeout SECONDS] ADDRESS";
+       rustium [--screenshot FILE.png] [--dump-text] [--eval JS] [--console] [--size WxH] [--full] [--scale N] [--timeout SECONDS] [--stats] [--archive DIR] ADDRESS";
+
+/// Private memory of this process, now and at its highest, in megabytes.
+fn memory() -> (usize, usize) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Counters { cb: u32, faults: u32, sizes: [usize; 8] }
+        #[link(name = "kernel32")]
+        extern "system" { fn GetCurrentProcess() -> isize; fn K32GetProcessMemoryInfo(p: isize, c: *mut Counters, n: u32) -> i32; }
+        let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, faults: 0, sizes: [0; 8] };
+        // SAFETY: `c` matches PROCESS_MEMORY_COUNTERS and its size is passed along.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0 { return (c.sizes[6] >> 20, c.sizes[7] >> 20); }
+    }
+    (0, 0)
+}
 
 fn js_string(s: &str) -> String { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "")) }
 
 pub fn run(args: &[String]) -> i32 {
     let (mut shot, mut text, mut console, mut full, mut eval, mut addr) = (None, false, false, false, None, None);
+    let (mut stats, mut archive, mut verify) = (false, None, false);
     let (mut w, mut h, mut scale, mut timeout) = (1280.0f32, 800.0f32, 1.0f32, 20.0f32);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -23,6 +39,9 @@ pub fn run(args: &[String]) -> i32 {
             "--dump-text" => text = true,
             "--console" => console = true,
             "--full" => full = true,
+            "--stats" => stats = true,
+            "--verify" => verify = true,
+            "--archive" => archive = it.next().cloned(),
             "--eval" => eval = it.next().cloned(),
             "--scale" => scale = it.next().and_then(|s| s.parse().ok()).unwrap_or(1.0f32).clamp(0.5, 4.0),
             "--timeout" => timeout = it.next().and_then(|s| s.parse().ok()).unwrap_or(20.0f32).clamp(0.0, 600.0),
@@ -33,7 +52,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let Some(url) = addr else { eprintln!("{HELP}"); return 2 };
     let profile = Profile::default();
-    let mut tab = Tab::new(Shared::new(Arc::new(|| {}), Box::new(move |u| profile.page(u))), (w, h));
+    let mut tab = Tab::new(Shared::with_client(archive.map_or_else(net::Client::new, |d| net::Client::with_archive(&d)), Arc::new(|| {}), Box::new(move |u| profile.page(u))), (w, h));
     tab.open(url);
     let start = Instant::now();
     let mut quiet = None;
@@ -45,6 +64,8 @@ pub fn run(args: &[String]) -> i32 {
         if start.elapsed() > Duration::from_secs_f32(timeout) { eprintln!("Timed out; using what has loaded so far. {}", tab.describe()); break; }
         std::thread::sleep(Duration::from_millis(5));
     }
+    if stats { let (now, peak) = memory(); println!("{} | memory {now} MB, peak {peak} MB", tab.stats()); }
+    if verify { if let Err(e) = tab.frame.borrow_mut().verify() { eprintln!("VERIFY {e}"); } }
     if let Some(js) = eval {
         // Promises are awaited for a few seconds.
         let first = tab.eval(&format!("globalThis.__result = undefined; var __v = (0, eval)({}); if (__v instanceof Promise) __v.then(v => {{ __result = String(v) }}, e => {{ __result = 'error: ' + e }}); else __result = String(__v); __result", js_string(&js)));
@@ -60,7 +81,12 @@ pub fn run(args: &[String]) -> i32 {
         let height = if full { f.page_size.1.clamp(h, 16_000.0) } else { h };
         let (pw, ph) = ((w * scale) as usize, (height * scale) as usize);
         let mut c = Canvas::new(pw, ph);
-        c.draw(&f.list.items, Rect::new(0.0, 0.0, pw as f32, ph as f32), (0.0, tab.scroll), scale);
+        // Decode whatever the first pass lacked, then draw for real.
+        for _ in 0..2 {
+            c.clear(gfx::Color::WHITE);
+            c.draw(&f.list.items, Rect::new(0.0, 0.0, pw as f32, ph as f32), (0.0, tab.scroll), scale);
+            for (p, w, h) in std::mem::take(&mut c.missing) { if p.claim() { p.decode_for(w, h); } }
+        }
         let rgb: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
         if let Err(e) = gfx::image::save_png(&path, pw as u32, ph as u32, &rgb) { eprintln!("Could not write {path}: {e}"); return 1; }
     }

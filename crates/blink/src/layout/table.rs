@@ -123,10 +123,14 @@ impl LBox {
             let b = &mut self.children[cell.row].children[cell.idx];
             if collapse {
                 // Adjacent cells share one border: keep only the right and bottom of each.
-                let mut s = (*b.style).clone();
-                if cell.col > 0 { s.border_style[3] = crate::style::BorderStyle::None; }
-                if cell.row > 0 && s.border_style[0] != crate::style::BorderStyle::None && s.border_style[2] != crate::style::BorderStyle::None { s.border_style[0] = crate::style::BorderStyle::None; }
-                b.style = std::rc::Rc::new(s);
+                let (st, none) = (&b.style, crate::style::BorderStyle::None);
+                let left = cell.col > 0 && st.border_style[3] != none;
+                let top = cell.row > 0 && st.border_style[0] != none && st.border_style[2] != none;
+                if left || top {
+                    let s = std::rc::Rc::make_mut(&mut b.style);
+                    if left { s.border_style[3] = none; }
+                    if top { s.border_style[0] = none; }
+                }
             }
             b.layout(Space { cb_w: w, force_w: Some(w), ..Default::default() }, None);
             if cell.rows == 1 { heights[cell.row] = heights[cell.row].max(b.h); }
@@ -163,6 +167,7 @@ impl LBox {
             b.x = col_x(cell.col) - gx;
             b.y = 0.0;
             let shift = match b.style.valign { VAlign::Middle => free / 2.0, VAlign::Bottom => free, _ => 0.0 };
+            b.cell_shift = shift.max(0.0);
             b.shift_content(shift.max(0.0));
         }
         y

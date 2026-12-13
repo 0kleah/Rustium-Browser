@@ -2,15 +2,20 @@
 use super::{Inl, Kind, LBox, Replaced};
 use crate::css::values::Len;
 use crate::dom::{Document, NodeData, NodeId, ROOT};
-use crate::style::{ComputedStyle, Display, Float, Styled, TextAlign};
+use crate::style::{ComputedStyle, Display, Float, Styles, TextAlign};
 use std::collections::HashMap;
+use gfx::picture::Picture;
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct BuildInput<'a> {
     pub doc: &'a Document,
-    pub styles: &'a HashMap<NodeId, Styled>,
-    /// Natural size of an image element's picture, once loaded.
-    pub image_size: &'a dyn Fn(NodeId) -> Option<(f32, f32)>,
+    pub styles: &'a Styles,
+    /// An image element's picture, once loaded.
+    pub image: &'a dyn Fn(NodeId) -> Option<Arc<Picture>>,
+    /// Boxes from the previous layout that are still good; see `salvage`.
+    pub old: RefCell<HashMap<NodeId, LBox>>,
 }
 
 enum Piece { Text(Option<NodeId>, String, Rc<ComputedStyle>), Open(NodeId, Rc<ComputedStyle>), Close, Br, Atom(LBox), Float(LBox), Abs(LBox), Block(LBox) }
@@ -25,12 +30,21 @@ pub fn build(b: &BuildInput) -> Option<LBox> {
 impl BuildInput<'_> {
     fn style(&self, n: NodeId) -> Option<&Rc<ComputedStyle>> { self.styles.get(&n).map(|s| &s.own) }
 
+    /// The previous box of `n`, if it played the same part in the layout.
+    fn reuse(&self, n: NodeId, fits: fn(&Kind) -> bool) -> Option<LBox> { self.old.borrow_mut().remove(&n).filter(|b| fits(&b.kind)) }
+
     fn element_box(&self, n: NodeId, st: &Rc<ComputedStyle>) -> LBox {
+        if let Some(b) = self.reuse(n, |k| !matches!(k, Kind::Row | Kind::Cell { .. })) { return b; }
         let e = self.doc.el(n).unwrap();
         let replaced = |r, w, h| LBox::new(Some(n), st.clone(), Kind::Replaced(r, w, h));
         match e.tag.as_str() {
-            "img" => return match (self.image_size)(n) { Some((w, h)) => replaced(Replaced::Image, Some(w), Some(h)), None => replaced(Replaced::Image, Some(0.0), Some(0.0)) },
-            "input" if e.attr("type") == Some("image") => { let s = (self.image_size)(n).unwrap_or((0.0, 0.0)); return replaced(Replaced::Image, Some(s.0), Some(s.1)); }
+            "img" | "input" if e.tag == "img" || e.attr("type") == Some("image") => {
+                let image = (self.image)(n);
+                let (w, h) = image.as_ref().map_or((0.0, 0.0), |p| (p.width as f32, p.height as f32));
+                let mut b = replaced(Replaced::Image, Some(w), Some(h));
+                b.image = image;
+                return b;
+            }
             "svg" => {
                 let px = |a: &str| e.attr(a).and_then(Len::parse_attr).and_then(|l| l.px_only());
                 let vb: Vec<f32> = e.attr("viewbox").unwrap_or("").split([' ', ',']).filter_map(|s| s.parse().ok()).collect();
@@ -70,11 +84,11 @@ impl BuildInput<'_> {
 
     fn children(&self, n: NodeId, st: &Rc<ComputedStyle>, out: &mut Vec<Piece>) {
         let s = &self.styles[&n];
-        if let Some(p) = &s.before { self.pseudo(n, p, out); }
+        if let Some(p) = s.before() { self.pseudo(n, p, out); }
         // Loose text in a closed <details> cannot be hidden by a CSS rule.
         let closed = self.doc.tag(n) == "details" && self.doc.attr(n, "open").is_none();
         for c in self.doc.flat_children(n).iter() { if !closed || self.doc.el(*c).is_some() { self.node(*c, st, out); } }
-        if let Some(p) = &s.after { self.pseudo(n, p, out); }
+        if let Some(p) = s.after() { self.pseudo(n, p, out); }
     }
 
     fn pseudo(&self, n: NodeId, st: &Rc<ComputedStyle>, out: &mut Vec<Piece>) {
@@ -111,7 +125,7 @@ impl BuildInput<'_> {
                 match e.tag.as_str() {
                     "br" if plain => { out.push(Piece::Br); return; }
                     "wbr" => { out.push(Piece::Text(Some(n), "\u{200b}".into(), parent.clone())); return; }
-                    "img" if (self.image_size)(n).is_none() && st.width.is_auto() && plain => {
+                    "img" if st.width.is_auto() && plain && !e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")) && (self.image)(n).is_none() => {
                         // Until (or unless) the picture loads, show its alternative text.
                         if let Some(a) = e.attr("alt").filter(|a| !a.trim().is_empty()) { out.push(Piece::Open(n, st.clone())); out.push(Piece::Text(Some(n), a.to_string(), st.clone())); out.push(Piece::Close); return; }
                     }
@@ -145,8 +159,7 @@ impl BuildInput<'_> {
 
     fn table(&self, n: NodeId, st: &Rc<ComputedStyle>) -> LBox {
         let mut t = LBox::new(Some(n), st.clone(), Kind::Table { cols: vec![] });
-        let mut st2 = (**st).clone();
-        if st.i.text_align == TextAlign::BlockCenter { st2.i.text_align = TextAlign::Start; t.style = Rc::new(st2); }
+        if st.i.text_align == TextAlign::BlockCenter { Rc::make_mut(&mut Rc::make_mut(&mut t.style).i).text_align = TextAlign::Start; }
         for c in self.doc.flat_children(n).iter() { if let Some(s) = self.style(*c) { self.table_part(*c, s, &mut t); } }
         t
     }
@@ -156,6 +169,7 @@ impl BuildInput<'_> {
             Display::None => {}
             Display::RowGroup | Display::Contents => for c in self.doc.flat_children(n).iter() { if let Some(s) = self.style(*c) { self.table_part(*c, s, t); } },
             Display::Row => {
+                if let Some(r) = self.reuse(n, |k| *k == Kind::Row) { t.children.push(r); return; }
                 let mut row = LBox::new(Some(n), st.clone(), Kind::Row);
                 for c in self.doc.flat_children(n).iter() { if let Some(s) = self.style(*c) { if s.display != Display::None { row.children.push(self.cell(*c, s)); } } }
                 t.children.push(row);
@@ -183,6 +197,7 @@ impl BuildInput<'_> {
 
     fn cell(&self, n: NodeId, st: &Rc<ComputedStyle>) -> LBox {
         let span = |a: &str| self.doc.attr(n, a).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
+        if let Some(b) = self.reuse(n, |k| matches!(k, Kind::Cell { .. })) { return b; }
         let mut b = self.element_box(n, st);
         if matches!(b.kind, Kind::Flow) { b.kind = Kind::Cell { colspan: span("colspan"), rowspan: span("rowspan") }; return b; }
         let mut c = LBox::anonymous(st, Kind::Cell { colspan: 1, rowspan: 1 });
@@ -272,7 +287,7 @@ impl BuildInput<'_> {
         if value.is_empty() {
             if let Some(p) = e.attr("placeholder").filter(|p| !p.is_empty()) {
                 value = p.to_string();
-                style = self.styles[&n].placeholder.clone().unwrap_or(style);
+                style = self.styles[&n].placeholder().cloned().unwrap_or(style);
             }
         }
         if !value.is_empty() { b.inline = Some(Rc::new(vec![Inl::Text { node: Some(n), text: value, style }])); }

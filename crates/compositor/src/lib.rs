@@ -3,6 +3,8 @@ use blink::paint::{Item, Radii};
 use blink::style::{BorderStyle, Gradient};
 use gfx::font::{self, FontKey};
 use gfx::image::Bitmap;
+use gfx::picture::Picture;
+use std::sync::Arc;
 use gfx::{Color, Rect};
 
 /// An opaque 0x00RRGGBB pixel buffer, the format the window expects.
@@ -12,6 +14,8 @@ pub struct Canvas {
     pub px: Vec<u32>,
     clips: Vec<(Rect, Radii)>,
     opacity: Vec<f32>,
+    /// Pictures that had no suitable decoded copy, and the size each is needed at.
+    pub missing: Vec<(Arc<Picture>, u32, u32)>,
 }
 
 /// Signed coverage of a pixel centre by a rounded rectangle, 0..1.
@@ -30,7 +34,7 @@ fn coverage(r: &Rect, rad: &Radii, x: f32, y: f32) -> f32 {
 }
 
 impl Canvas {
-    pub fn new(w: usize, h: usize) -> Self { Canvas { w, h, px: vec![0xffffff; w * h], clips: vec![], opacity: vec![] } }
+    pub fn new(w: usize, h: usize) -> Self { Canvas { w, h, px: vec![0xffffff; w * h], clips: vec![], opacity: vec![], missing: vec![] } }
     pub fn clear(&mut self, c: Color) { self.px.fill((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32); }
 
     fn bounds(&self) -> Rect { self.clips.iter().fold(Rect::new(0.0, 0.0, self.w as f32, self.h as f32), |r, c| r.intersect(&c.0)) }
@@ -284,7 +288,13 @@ impl Canvas {
                 Item::Border { rect, widths, colors, styles, radii } => { let r = t(rect); if seen(&r) { self.border(r, &widths.map(|w| w * scale), colors, styles, &rr(radii)); } }
                 Item::Shadow { rect, color, blur, radii, hole } => { let r = t(rect); if seen(&r.inset(-blur * scale)) { self.shadow(r, *color, blur * scale, &rr(radii), (t(&hole.0), rr(&hole.1))); } }
                 Item::Gradient { rect, clip, gradient, radii } => { let c = t(clip); if seen(&c) { self.gradient(t(rect), c, gradient, &rr(radii), scale); } }
-                Item::Image { rect, clip, image, radii, repeat, tint } => { let c = t(clip); if seen(&c) { self.image(t(rect), c, image, &rr(radii), *repeat, *tint); } }
+                Item::Image { rect, clip, image, radii, repeat, tint } => { let c = t(clip); if seen(&c) {
+                    let r = t(rect);
+                    let (w, h) = (r.w.ceil().max(1.0) as u32, r.h.ceil().max(1.0) as u32);
+                    let (bitmap, better) = image.at(w, h);
+                    if better { self.missing.push((image.clone(), w, h)); }
+                    if let Some(b) = bitmap { self.image(r, c, &b, &rr(radii), *repeat, *tint); }
+                } }
                 Item::Text { x, baseline, text, font, size, color, spacing, width } => {
                     let r = t(&Rect::new(*x, baseline - size * 1.5, *width + size, size * 2.5));
                     if seen(&r) { self.text(font, size * scale, text, (x - dx) * scale + view.x, (baseline - dy) * scale + view.y, *color, spacing * scale); }

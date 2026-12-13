@@ -214,8 +214,8 @@ impl LBox {
     fn inline_baseline(&self) -> f32 {
         fn last(b: &LBox) -> Option<f32> {
             if let Some(l) = b.lines.last() { return Some(l.baseline); }
-            if matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Table { .. } | Kind::Row) { return b.children.iter().filter(|c| c.in_flow()).find_map(|c| last(c).map(|y| y + c.y)); }
-            b.children.iter().rev().filter(|c| c.in_flow()).find_map(|c| last(c).map(|y| y + c.y))
+            if matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Table { .. } | Kind::Row) { return b.children.iter().filter(|c| c.in_flow()).find_map(|c| last(c).map(|y| y + c.flow_y())); }
+            b.children.iter().rev().filter(|c| c.in_flow()).find_map(|c| last(c).map(|y| y + c.flow_y()))
         }
         let clipped = self.control.is_none() && self.style.overflow.1 != Overflow::Visible;
         if !matches!(self.kind, Kind::Replaced(..)) && !clipped {

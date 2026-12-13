@@ -42,7 +42,7 @@ impl Response {
     pub fn text(&self) -> String { decode(&self.body, self.header("content-type")) }
 }
 
-pub struct Client { agent: ureq::Agent, pub jar: Mutex<Jar>, cache: Mutex<HashMap<String, (Instant, Response)>> }
+pub struct Client { agent: ureq::Agent, pub jar: Mutex<Jar>, cache: Mutex<HashMap<String, (Instant, Response)>>, archive: Option<std::path::PathBuf> }
 
 impl Default for Client { fn default() -> Self { Self::new() } }
 
@@ -57,10 +57,39 @@ impl Client {
     pub fn new() -> Self {
         let agent = ureq::Agent::config_builder().max_redirects(0).max_redirects_will_error(false).http_status_as_error(false).user_agent(USER_AGENT).allow_non_standard_methods(true)
             .timeout_connect(Some(Duration::from_secs(15))).timeout_global(Some(Duration::from_secs(60))).build().new_agent();
-        Client { agent, jar: Default::default(), cache: Default::default() }
+        Client { agent, jar: Default::default(), cache: Default::default(), archive: None }
     }
 
+    /// Replays responses saved in `dir`, saving any that are missing. For repeatable tests and benchmarks.
+    pub fn with_archive(dir: &str) -> Self { let _ = std::fs::create_dir_all(dir); Client { archive: Some(dir.into()), ..Self::new() } }
+
     pub fn load(&self, req: Request) -> Result<Response, String> {
+        let Some(dir) = self.archive.as_ref().filter(|_| matches!(req.url.scheme(), "http" | "https")) else { return self.fetch(req) };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (&req.method, strip_fragment(&req.url).as_str(), &req.body).hash(&mut h);
+        let path = dir.join(format!("{:016x}", h.finish()));
+        // Layout: final address, status, headers, a blank line, then the body.
+        if let Ok(b) = std::fs::read(&path) {
+            if let Some(end) = b.windows(2).position(|w| w == b"\n\n") {
+                let head = String::from_utf8_lossy(&b[..end]).into_owned();
+                let mut l = head.lines();
+                let (url, status) = (l.next().and_then(|u| Url::parse(u).ok()), l.next().and_then(|s| s.parse().ok()));
+                if let (Some(mut url), Some(status)) = (url, status) {
+                    if url.fragment().is_none() { url.set_fragment(req.url.fragment()); }
+                    return Ok(Response { url, status, headers: l.filter_map(|h| h.split_once(": ")).map(|(a, b)| (a.into(), b.into())).collect(), body: b[end + 2..].to_vec() });
+                }
+            }
+        }
+        let r = self.fetch(req)?;
+        let mut out = format!("{}\n{}\n{}", r.url, r.status, r.headers.iter().map(|(a, b)| format!("{a}: {}\n", b.replace('\n', " "))).collect::<String>()).into_bytes();
+        out.push(b'\n');
+        out.extend(&r.body);
+        let _ = std::fs::write(path, out);
+        Ok(r)
+    }
+
+    fn fetch(&self, req: Request) -> Result<Response, String> {
         let initiator = match &req.purpose { Purpose::TopLevel => None, Purpose::FromPage(u) | Purpose::Subresource(u) | Purpose::Fetch(u) => Some(u.clone()) };
         match req.url.scheme() {
             "data" => return data_url(&req.url),

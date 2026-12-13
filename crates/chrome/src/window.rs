@@ -160,12 +160,14 @@ impl App {
         let scale = self.scale();
         let mut c = std::mem::replace(&mut self.canvas, Canvas::new(0, 0));
         c.clear(Color::WHITE);
+        gfx::picture::begin_frame();
         {
             let t = &self.tabs[self.active];
             let f = t.frame.borrow();
             let view = Rect::new(0.0, TOP * scale, s.width as f32, (s.height as f32 - TOP * scale).max(0.0));
             c.draw(&f.list.items, view, (0.0, t.scroll), scale * self.zoomed());
         }
+        self.tabs[self.active].decode(std::mem::take(&mut c.missing));
         if let Some((r, _)) = self.scrollbar() { c.fill(Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale), Color::rgba(90, 70, 60, if self.drag.is_some() { 170 } else { 100 }), [4.5 * scale; 4]); }
         self.chrome().draw(&mut c);
         if let Some(sf) = &mut self.surface {

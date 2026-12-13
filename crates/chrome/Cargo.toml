@@ -10,6 +10,7 @@ blink = { version = "0.1.0", path = "../blink" }
 compositor = { version = "0.1.0", path = "../compositor" }
 content = { version = "0.1.0", path = "../content" }
 gfx = { version = "0.1.0", path = "../gfx" }
+net = { version = "0.1.0", path = "../net" }
 softbuffer = "0.4.8"
 url = "2.5.9"
 winit = "0.30.13"

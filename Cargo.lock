@@ -2845,6 +2845,7 @@ dependencies = [
  "compositor",
  "content",
  "gfx",
+ "net",
  "softbuffer",
  "url",
  "winit",

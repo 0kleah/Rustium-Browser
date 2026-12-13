@@ -5,6 +5,8 @@ use crate::dom::Document;
 use crate::html::parse_document;
 use crate::style::Engine;
 
+fn picture() -> Arc<Picture> { Picture::from_bitmap(Arc::new(gfx::image::Bitmap { width: 100, height: 50, data: vec![0; 20_000] })) }
+
 struct T { doc: Document, root: LBox }
 
 fn lay(html: &str) -> T {
@@ -12,7 +14,7 @@ fn lay(html: &str) -> T {
     let mut css = String::from("body{margin:0;font-size:10px;line-height:20px}");
     for n in doc.descendants(0) { if doc.tag(n) == "style" { css.push_str(&doc.text(n)); } }
     let styles = Engine::new(&[Rc::new(parse_sheet(&css))], Media { width: 800.0, height: 600.0, dark: false }).style_tree(&doc, &MatchState::default(), 0, &Default::default());
-    let mut root = build(&BuildInput { doc: &doc, styles: &styles, image_size: &|_| Some((100.0, 50.0)) }).unwrap();
+    let mut root = build(&BuildInput { doc: &doc, styles: &styles, image: &|_| Some(picture()), old: Default::default() }).unwrap();
     layout_root(&mut root, 800.0, 600.0);
     T { doc, root }
 }
@@ -34,6 +36,10 @@ impl T {
 #[test] fn margins_collapse_through_parents() {
     let t = lay("<div id=a><p id=b style='margin:15px 0;height:10px'></p></div><div id=c style='margin-top:5px;height:1px'></div>");
     assert_eq!((t.r("a").1, t.r("b").1, t.r("c").1), (15.0, 15.0, 40.0));
+}
+#[test] fn bottom_margins_of_flex_and_tables() {
+    let t = lay("<div style='display:flex;margin-bottom:10px'><i style='height:5px'></i></div><table cellspacing=0 style='margin-bottom:7px;height:9px'><tr><td></table><p id=a style='margin:0'>x");
+    assert_eq!(t.r("a").1, 31.0);
 }
 #[test] fn border_box() {
     let t = lay("<div id=a style='box-sizing:border-box;width:100px;padding:10px;height:50px'></div>");

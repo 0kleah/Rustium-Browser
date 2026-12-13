@@ -2,11 +2,10 @@
 use crate::css::values::Len;
 use crate::dom::{Document, NodeId};
 use crate::layout::{Frag, Kind, LBox, Replaced};
-use crate::style::{Background, BgImage, BgSize, BorderStyle, ComputedStyle, Display, Float, Gradient, ObjectFit, Position, Styled};
+use crate::style::{Background, BgImage, BgSize, BorderStyle, ComputedStyle, Display, Float, Gradient, ObjectFit, Position, Styles};
 use gfx::font::{measure, metrics, FontKey};
-use gfx::image::Bitmap;
+use gfx::picture::Picture;
 use gfx::{Color, Rect};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,7 +21,7 @@ pub enum Item {
     Text { x: f32, baseline: f32, text: String, font: FontKey, size: f32, color: Color, spacing: f32, width: f32 },
     /// `rect` is one tile; tiles repeat across `clip` on the axes set in `repeat`.
     /// With a `tint`, only the image's transparency is used, as a mask for that colour.
-    Image { rect: Rect, clip: Rect, image: Arc<Bitmap>, radii: Radii, repeat: (bool, bool), tint: Option<Color> },
+    Image { rect: Rect, clip: Rect, image: Arc<Picture>, radii: Radii, repeat: (bool, bool), tint: Option<Color> },
     PushClip(Rect, Radii),
     PopClip,
     PushOpacity(f32),
@@ -35,14 +34,14 @@ pub enum Item {
 pub struct Hit { pub rect: Rect, pub node: NodeId, pub fixed: bool }
 
 #[derive(Default)]
-pub struct DisplayList { pub items: Vec<Item>, pub hits: Vec<Hit> }
+pub struct DisplayList { pub items: Vec<Item>, pub hits: Vec<Hit>, /// Images with `loading=lazy` that have not loaded, and their vertical positions.
+    pub lazy: Vec<(NodeId, f32)> }
 
 pub struct PaintInput<'a> {
     pub doc: &'a Document,
-    pub styles: &'a HashMap<NodeId, Styled>,
-    pub image: &'a dyn Fn(NodeId) -> Option<Arc<Bitmap>>,
-    pub bg_image: &'a dyn Fn(&str) -> Option<Arc<Bitmap>>,
-    pub svg: &'a dyn Fn(NodeId, &ComputedStyle, f32, f32) -> Option<Arc<Bitmap>>,
+    pub styles: &'a Styles,
+    pub bg_image: &'a dyn Fn(&str) -> Option<Arc<Picture>>,
+    pub svg: &'a dyn Fn(NodeId, &ComputedStyle, f32, f32) -> Option<Arc<Picture>>,
     /// Focused control and the caret position inside its value, in characters.
     pub caret: Option<(NodeId, usize)>,
     pub focus: Option<NodeId>,
@@ -99,6 +98,7 @@ impl<'t> Painter<'_, 't> {
         for c in d { self.run_deferred(c); }
         self.out.items.append(&mut flow.items);
         self.out.hits.append(&mut flow.hits);
+        self.out.lazy.append(&mut flow.lazy);
         for c in rest { self.run_deferred(c); }
         if faded { self.push(Item::PopOpacity); }
     }
@@ -172,11 +172,11 @@ impl<'t> Painter<'_, 't> {
         let inner = Rect::new(x + b.content_x(), y + b.content_y(), b.content_w(), b.inner_h());
         if let (Kind::Replaced(kind, nw, nh), Some(n)) = (&b.kind, b.node) {
             match kind {
-                Replaced::Image => if let Some(img) = (self.inp.image)(n) {
+                Replaced::Image => if let Some(img) = b.image.clone() {
                     let fitted = object_fit(s.object_fit, inner, nw.unwrap_or(1.0), nh.unwrap_or(1.0));
                     let rr = r.map(|r| (r - b.bor[0]).max(0.0));
                     self.push(Item::Image { rect: fitted, clip: inner.intersect(&fitted), image: img, radii: rr, repeat: (false, false), tint: None });
-                },
+                } else if self.inp.doc.attr(n, "loading").is_some() { self.out.lazy.push((n, if self.fixed { 0.0 } else { y })); },
                 Replaced::Svg => if let Some(img) = (self.inp.svg)(n, s, inner.w, inner.h) { self.push(Item::Image { rect: inner, clip: inner, image: img, radii: [0.0; 4], repeat: (false, false), tint: None }); },
                 Replaced::Blank => if matches!(self.inp.doc.tag(n), "iframe" | "video" | "embed" | "object") { self.push(Item::Rect { rect: inner, color: Color::hex(0xf0f0f0), radii: [0.0; 4] }); },
             }

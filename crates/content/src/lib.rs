@@ -10,7 +10,7 @@ pub use input::{Key, Popup};
 use bindings::{prepare, Action, FetchResult, Runtime, Services};
 use blink::dom::{NodeId, ROOT};
 use blink::frame::{Frame, Resource};
-use gfx::image::{decode, Bitmap};
+use gfx::picture::Picture;
 use net::{Client, Purpose, Request, Response};
 use pool::Pool;
 use std::cell::RefCell;
@@ -33,8 +33,9 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(wake: Arc<dyn Fn() + Send + Sync>, internal: Box<dyn Fn(&Url) -> Option<String>>) -> Rc<Self> {
-        Rc::new(Shared { client: Arc::new(Client::new()), pool: Pool::new(12), storage: Default::default(), wake, internal })
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>, internal: Box<dyn Fn(&Url) -> Option<String>>) -> Rc<Self> { Self::with_client(Client::new(), wake, internal) }
+    pub fn with_client(client: Client, wake: Arc<dyn Fn() + Send + Sync>, internal: Box<dyn Fn(&Url) -> Option<String>>) -> Rc<Self> {
+        Rc::new(Shared { client: Arc::new(client), pool: Pool::new(12), storage: Default::default(), wake, internal })
     }
 }
 
@@ -49,7 +50,9 @@ impl Services for Shared {
 enum Msg {
     Document(Result<Response, String>),
     Style(String, Option<String>),
-    Image(String, Option<Arc<Bitmap>>),
+    Image(String, Option<Arc<Picture>>),
+    /// A picture was decoded for display.
+    Decoded,
     Font(String, Option<Arc<Vec<u8>>>),
     Script(NodeId, Option<String>),
     Fetch(f64, Result<Response, String>),
@@ -88,6 +91,9 @@ pub struct Tab {
     outstanding: usize,
     styles_left: usize,
     committed: Instant,
+    started: Instant,
+    /// Milliseconds from navigation to commit, first paint and the load event.
+    pub timing: [u32; 3],
     content_loaded: bool,
     load_fired: bool,
     refresh: Option<(Instant, Url)>,
@@ -104,7 +110,7 @@ impl Tab {
         let frame = Rc::new(RefCell::new(Frame::new("", Url::parse("about:blank").unwrap(), viewport)));
         Tab {
             shared, frame, rt: None, tx, rx, page: 0, load: 0, pending: None, entries: vec![], index: 0, viewport, scroll: 0.0, scripts: vec![], ran: HashSet::new(), graph: Default::default(), outstanding: 0, styles_left: 0,
-            committed: Instant::now(), content_loaded: true, load_fired: true, refresh: None, restore: None, next_timer: None, events: vec![], popup: None, input: Default::default(),
+            committed: Instant::now(), started: Instant::now(), timing: [0; 3], content_loaded: true, load_fired: true, refresh: None, restore: None, next_timer: None, events: vec![], popup: None, input: Default::default(),
         }
     }
 
@@ -120,6 +126,7 @@ impl Tab {
         // Pages may not open internal pages, and data: addresses would let them fake other sites.
         if from_web && matches!(req.url.scheme(), "rustium" | "data" | "javascript") { self.events.push(Event::Console("error".into(), format!("Blocked navigation to a {}: address", req.url.scheme()))); return; }
         self.load += 1;
+        self.started = Instant::now();
         let load = self.load;
         self.refresh = None;
         if matches!(req.url.scheme(), "rustium" | "about") {
@@ -177,7 +184,7 @@ impl Tab {
                 let url = r.url.clone();
                 let sniff = mime.is_empty() && String::from_utf8_lossy(&r.body[..r.body.len().min(512)]).to_ascii_lowercase().contains("<html");
                 if mime.contains("html") || sniff || mime == "application/xml" { (url, r.text(), None) }
-                else if mime.starts_with("image/") { let b = decode(&r.body, &mime); (url.clone(), pages::image(&url), Some(b)) }
+                else if mime.starts_with("image/") { let b = Picture::open(Arc::new(r.body), &mime); (url.clone(), pages::image(&url), Some(b)) }
                 else if mime.starts_with("text/") || mime.is_empty() || mime.contains("json") || mime.contains("javascript") || mime.contains("xml") { (url.clone(), pages::text(&url, &r.text()), None) }
                 else { (url.clone(), pages::error(&url, &format!("Rustium cannot display this type of file ({mime}).")), None) }
             }
@@ -206,6 +213,7 @@ impl Tab {
         self.styles_left = 0;
         self.next_timer = None;
         self.committed = Instant::now();
+        self.timing = [self.started.elapsed().as_millis() as u32, 0, 0];
         self.content_loaded = false;
         self.load_fired = false;
 
@@ -281,6 +289,7 @@ impl Tab {
         }
         if !self.load_fired && self.outstanding == 0 {
             self.load_fired = true;
+            self.timing[2] = self.started.elapsed().as_millis() as u32;
             if let Some(r) = &mut self.rt { r.set_ready("complete"); }
             self.fire(None, "load", "{}");
             self.fire(None, "pageshow", "{}");
@@ -382,7 +391,20 @@ impl Tab {
     // ---- Loading ----
 
     fn request_resources(&mut self) {
-        let want = self.frame.borrow_mut().take_requests();
+        let want = self.frame.borrow_mut().take_requests(self.scroll);
+        self.load_resources(want);
+    }
+
+    /// Decodes pictures that the last drawing lacked. They appear once a worker is done.
+    pub fn decode(&self, missing: Vec<(Arc<Picture>, u32, u32)>) {
+        for (p, w, h) in missing {
+            if !p.claim() { continue; }
+            let (tx, wake, page) = (self.tx.clone(), self.shared.wake.clone(), self.page);
+            self.shared.pool.run(Box::new(move || { p.decode_for(w, h); let _ = tx.send((page, Msg::Decoded)); wake(); }));
+        }
+    }
+
+    fn load_resources(&mut self, want: Vec<Resource>) {
         let page = self.url();
         for r in want {
             let (s, style) = match &r { Resource::Style(u) => (u.clone(), true), Resource::Image(u) | Resource::Font(u) => (u.clone(), false) };
@@ -399,7 +421,7 @@ impl Tab {
             let req = Request::get(u, Purpose::Subresource(page.clone()));
             self.fetch(req, self.page, move |r| {
                 let r = r.ok().filter(|r| r.ok());
-                if style { Msg::Style(s, r.map(|r| r.text())) } else { Msg::Image(s, r.and_then(|r| decode(&r.body, &r.mime()))) }
+                if style { Msg::Style(s, r.map(|r| r.text())) } else { Msg::Image(s, r.and_then(|r| { let m = r.mime(); Picture::open(Arc::new(r.body), &m) })) }
             });
         }
     }
@@ -433,18 +455,22 @@ impl Tab {
                     self.run_actions();
                 }
                 Msg::Module(u, r) => self.module_loaded(u, r),
+                Msg::Decoded => continue,
                 Msg::Document(_) => {}
             }
             self.run_scripts();
         }
         if self.refresh.as_ref().is_some_and(|r| r.0 <= Instant::now()) { let (_, u) = self.refresh.take().unwrap(); self.follow(u, true); }
+        if self.input.scrolled { let want = self.frame.borrow_mut().take_lazy(self.scroll); self.load_resources(want); }
         if std::mem::take(&mut self.input.scrolled) { changed = true; self.fire(None, "scroll", "{}"); self.input.scrolled = false; }
         let next = self.rt.as_mut().and_then(|r| r.tick());
         self.run_actions();
         self.next_timer = next.map(|ms| Instant::now() + Duration::from_secs_f64((ms / 1000.0).clamp(0.004, 3600.0)));
         // Hold the first paint briefly so pages do not flash unstyled.
         if self.styles_left > 0 && self.committed.elapsed() < Duration::from_millis(1500) { return changed; }
-        if self.frame.borrow_mut().update() { changed = true; self.request_resources(); }
+        let painted = self.frame.borrow_mut().update();
+        if painted && self.timing[1] == 0 { self.timing[1] = self.started.elapsed().as_millis() as u32; }
+        if painted { changed = true; self.request_resources(); }
         if let Some(y) = self.restore { if self.max_scroll() >= y || self.load_fired { self.restore = None; self.scroll_to(y); } }
         else if self.load_fired && !self.input.jumped { self.input.jumped = true; if self.scroll == 0.0 && self.scroll_to_fragment() { changed = true; } }
         let m = self.max_scroll();
@@ -459,8 +485,15 @@ impl Tab {
     }
     /// True once everything the page asked for has arrived.
     pub fn settled(&self) -> bool { self.pending.is_none() && self.load_fired && self.outstanding == 0 }
+    /// One line of timing figures for `--stats`.
+    pub fn stats(&self) -> String {
+        let f = self.frame.borrow();
+        let s = f.stats;
+        let ms = |d: Duration| d.as_millis();
+        format!("commit {} paint {} load {} | style {}ms/{} layout {}ms/{} list {}ms/{} script {}ms | {} nodes", self.timing[0], self.timing[1], self.timing[2], ms(s.style), s.styles, ms(s.layout), s.layouts, ms(s.paint), s.paints, self.rt.as_ref().map_or(0, |r| ms(r.busy)), f.doc.nodes.len())
+    }
     /// A short progress summary for diagnostics.
-    pub fn describe(&self) -> String { format!("{} requests left, {} scripts waiting, {} nodes, last layout {:?}", self.outstanding, self.scripts.len(), self.frame.borrow().doc.nodes.len(), self.frame.borrow().cost) }
+    pub fn describe(&self) -> String { format!("{} requests left, {} scripts waiting, {} nodes", self.outstanding, self.scripts.len(), self.frame.borrow().doc.nodes.len()) }
     pub fn take_events(&mut self) -> Vec<Event> { std::mem::take(&mut self.events) }
     pub fn resize(&mut self, v: (f32, f32)) {
         if self.viewport == v { return; }

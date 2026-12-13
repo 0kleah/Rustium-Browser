@@ -143,12 +143,15 @@ impl LBox {
         let col_x = |c: usize| x0 + cs[..c].iter().sum::<f32>() + (cg + xs) * c as f32;
 
         let mut heights = vec![];
+        let mut spaces = vec![];
         for s in &slots {
             let w = cs[s.col..s.col + s.cols].iter().sum::<f32>() + (cg + xs) * (s.cols - 1) as f32;
             let c = &mut self.children[s.i];
             let js = match if c.style.justify_self == Align::Auto { st.justify_items } else { c.style.justify_self } { Align::Normal | Align::Auto => Align::Stretch, a => a };
             let fit = js != Align::Stretch || c.style.margin[1].is_auto() || c.style.margin[3].is_auto();
-            c.layout(Space { cb_w: w, cb_h: None, fit, ..Default::default() }, None);
+            let sp = Space { cb_w: w, cb_h: None, fit, ..Default::default() };
+            c.measure(sp);
+            spaces.push(sp);
             let free = w - c.outer_w();
             let off = match (c.style.margin[3].is_auto(), c.style.margin[1].is_auto(), js) { (true, true, _) => free.max(0.0) / 2.0, (true, false, _) => free.max(0.0), (_, _, Align::Center) => free / 2.0, (_, _, Align::End) => free, _ => 0.0 };
             c.x = cx + col_x(s.col) + off + c.mar[3];
@@ -159,7 +162,8 @@ impl LBox {
         let rs = size_tracks(&rows, ch, rg, &heights, stretch_rows);
         let used = rs.iter().sum::<f32>() + rg * nr.saturating_sub(1) as f32;
         let (y0, ys) = distribute(st.align_content, ch.map_or(0.0, |h| h - used), nr);
-        for s in &slots {
+        for (s, sp) in slots.iter().zip(spaces) {
+            let mut sp = sp;
             let y = y0 + rs[..s.row].iter().sum::<f32>() + (rg + ys) * s.row as f32;
             let h = rs[s.row..s.row + s.rows].iter().sum::<f32>() + (rg + ys) * (s.rows - 1) as f32;
             let w = cs[s.col..s.col + s.cols].iter().sum::<f32>() + (cg + xs) * (s.cols - 1) as f32;
@@ -168,8 +172,9 @@ impl LBox {
             let va = (c.style.margin[0].is_auto(), c.style.margin[2].is_auto());
             if a == Align::Stretch && va == (false, false) && c.style.aspect.is_none() && (c.style.height.is_auto() || c.style.height.has_pct()) && !matches!(c.kind, super::Kind::Replaced(..)) {
                 let want = if c.style.height.has_pct() { c.fixed_h(Some(h)).unwrap_or(h) } else { c.clamp_h((h - c.mar[0] - c.mar[2]).max(0.0), Some(h)) };
-                if (want - c.h).abs() > 0.01 { let cur = c.w; c.layout(Space { cb_w: w, cb_h: Some(h), force_w: Some(cur), force_h: Some(want), fit: false }, None); }
+                if (want - c.h).abs() > 0.01 { sp = Space { cb_w: w, cb_h: Some(h), force_w: Some(c.w), force_h: Some(want), fit: false }; }
             }
+            c.layout(sp, None);
             let free = h - c.outer_h();
             let off = match (va, a) { ((true, true), _) => free.max(0.0) / 2.0, ((true, false), _) => free.max(0.0), (_, Align::Center) => free / 2.0, (_, Align::End) => free, _ => 0.0 };
             c.y = cy + y + off + c.mar[0];

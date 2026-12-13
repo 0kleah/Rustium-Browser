@@ -36,13 +36,13 @@ impl LBox {
                 Some(v) => v,
                 None if col => {
                     let side_auto = s.margin[1].is_auto() || s.margin[3].is_auto();
-                    c.layout(Space { cb_w: cw, cb_h: ch, fit: !stretch || st.wrap || side_auto, ..Default::default() }, None);
+                    c.measure(Space { cb_w: cw, cb_h: ch, fit: !stretch || st.wrap || side_auto, ..Default::default() });
                     content_h = Some(c.h);
                     c.h
                 }
                 None => match basis { Len::MinContent => c.content_sizes().0 + extra, _ => {
                     if let (Kind::Replaced(..), _) | (_, Some(_)) = (&c.kind, s.aspect) {
-                        c.layout(Space { cb_w: cw, cb_h: ch, fit: true, ..Default::default() }, None);
+                        c.measure(Space { cb_w: cw, cb_h: ch, fit: true, ..Default::default() });
                         c.w
                     } else { c.content_sizes().1 + extra }
                 } },
@@ -57,7 +57,7 @@ impl LBox {
                     let content = if col {
                         match content_h {
                             Some(h) => h,
-                            None => { c.layout(Space { cb_w: cw, cb_h: None, fit: !stretch, ..Default::default() }, None); c.content_h + c.bor[0] + c.bor[2] }
+                            None => { c.measure(Space { cb_w: cw, cb_h: None, fit: !stretch, ..Default::default() }); c.content_h + c.bor[0] + c.bor[2] }
                         }
                     } else if matches!(c.kind, Kind::Replaced(..)) { base.min(c.content_sizes().0 + extra) } else { c.content_sizes().0 + extra };
                     size.resolve_opt(main_avail).map_or(content, |v| content.min(bx(v))).min(max)
@@ -88,17 +88,20 @@ impl LBox {
         for l in &mut lines { resolve(l, main_size, main_gap, &self.children); }
 
         // Cross sizes.
+        let space_of = |c: &LBox, main: f32| {
+            let stretch = align_of(c) == Align::Stretch;
+            let side_auto = c.style.margin[1].is_auto() || c.style.margin[3].is_auto();
+            if col { Space { cb_w: cw, cb_h: Some(main_size), fit: !stretch || st.wrap || side_auto, force_h: Some(main), force_w: None } }
+            else { Space { cb_w: cw, cb_h: ch, fit: false, force_w: Some(main), force_h: None } }
+        };
         let cross_avail = if col { Some(cw) } else { ch };
         let mut cross: Vec<f32> = vec![];
         for l in &lines {
             let mut size = 0.0f32;
             for it in l {
                 let c = &mut self.children[it.i];
-                let stretch = align_of(c) == Align::Stretch;
-                let side_auto = c.style.margin[1].is_auto() || c.style.margin[3].is_auto();
-                let sp = if col { Space { cb_w: cw, cb_h: Some(main_size), fit: !stretch || st.wrap || side_auto, force_h: Some(it.main), force_w: None } }
-                    else { Space { cb_w: cw, cb_h: ch, fit: false, force_w: Some(it.main), force_h: None } };
-                c.layout(sp, None);
+                let sp = space_of(c, it.main);
+                c.measure(sp);
                 size = size.max(if col { c.outer_w() } else { c.outer_h() });
             }
             cross.push(size);
@@ -127,10 +130,12 @@ impl LBox {
                 let a = align_of(c);
                 let size_auto = if col { c.style.width.is_auto() } else { c.style.height.is_auto() };
                 let cross_auto = if col { (c.style.margin[3].is_auto(), c.style.margin[1].is_auto()) } else { (c.style.margin[0].is_auto(), c.style.margin[2].is_auto()) };
+                let mut sp = space_of(c, it.main);
                 if a == Align::Stretch && size_auto && cross_auto == (false, false) {
-                    if col { let w = c.clamp_w((size - c.mar[1] - c.mar[3]).max(0.0), cw); if (w - c.w).abs() > 0.01 { c.layout(Space { cb_w: cw, cb_h: Some(main_size), force_w: Some(w), force_h: Some(it.main), fit: false }, None); } }
-                    else { let h = c.clamp_h((size - c.mar[0] - c.mar[2]).max(0.0), ch); if (h - c.h).abs() > 0.01 { c.layout(Space { cb_w: cw, cb_h: ch, force_w: Some(it.main), force_h: Some(h), fit: false }, None); } }
+                    if col { let w = c.clamp_w((size - c.mar[1] - c.mar[3]).max(0.0), cw); if (w - c.w).abs() > 0.01 { sp = Space { cb_w: cw, cb_h: Some(main_size), force_w: Some(w), force_h: Some(it.main), fit: false }; } }
+                    else { let h = c.clamp_h((size - c.mar[0] - c.mar[2]).max(0.0), ch); if (h - c.h).abs() > 0.01 { sp = Space { cb_w: cw, cb_h: ch, force_w: Some(it.main), force_h: Some(h), fit: false }; } }
                 }
+                c.layout(sp, None);
                 let before = auto(c);
                 if before.0 { m += auto_size; }
                 let outer = if col { c.outer_w() } else { c.outer_h() };

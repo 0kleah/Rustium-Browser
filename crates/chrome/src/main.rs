@@ -8,7 +8,7 @@ mod window;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| matches!(a.as_str(), "--screenshot" | "--dump-text" | "--eval" | "--version" | "--help")) {
+    if args.iter().any(|a| matches!(a.as_str(), "--screenshot" | "--dump-text" | "--eval" | "--version" | "--help" | "--stats")) {
         attach_console();
         std::process::exit(headless::run(&args));
     }
