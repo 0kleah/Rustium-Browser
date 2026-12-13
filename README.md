@@ -42,6 +42,16 @@ Always use `--release`; debug builds are slow. Development and testing happen on
 
 Cookies and site storage last until the browser closes. Bookmarks and history are stored in `%LOCALAPPDATA%\Rustium`.
 
+## Speed and memory
+
+Style and layout only redo the parts of a page that changed, pictures are decoded when they come into view, and prepared stylesheets are shared between components. `third_party/` holds patched copies of the Boa JavaScript engine; its README lists the changes.
+
+These headless flags help when measuring:
+
+- `--stats` prints load time, time spent per stage, and memory
+- `--archive DIR` records responses the first time and replays them afterwards
+- `--verify` compares the incremental result with a full recalculation
+
 ## Shortcuts
 
 | Keys | Action |
