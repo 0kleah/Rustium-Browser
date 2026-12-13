@@ -1,0 +1,9 @@
+[package]
+name = "compositor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+blink = { version = "0.1.0", path = "../blink" }
+gfx = { version = "0.1.0", path = "../gfx" }
